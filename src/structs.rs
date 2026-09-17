@@ -1,20 +1,13 @@
 use bincode::{
 	Decode, Encode,
 	config::{Configuration, Fixint, LittleEndian},
-	de::{Decoder, read::Reader},
+	de::Decoder,
 	enc::{Encoder, write::Writer},
-	error::{
-		AllowedEnumVariants::{Allowed, Range},
-		DecodeError, EncodeError,
-	},
+	error::{AllowedEnumVariants::Range, DecodeError, EncodeError},
 };
-use clap::ValueEnum;
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
-use std::{
-	hash::{DefaultHasher, Hash, Hasher},
-	io::Write,
-};
+use std::io::Write;
 
 pub const BINCODE_CONFIG: Configuration<LittleEndian, Fixint> = bincode::config::standard()
 	.with_little_endian()
@@ -23,13 +16,6 @@ pub const BINCODE_CONFIG: Configuration<LittleEndian, Fixint> = bincode::config:
 pub const PROTOCOL_VERSION: u32 = 82;
 pub const PROTOCOL_OFFSET_16BIT: i64 = 1 << 16;
 pub const PROTOCOL_OFFSET_32BIT: i64 = (1 << 16) + (1 << 32);
-
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-pub enum UtracyFormat {
-	Compressed,
-	Uncompressed,
-	Auto,
-}
 
 #[derive(Debug)]
 pub struct U16SizeString<'l>(pub &'l String);
@@ -42,88 +28,6 @@ impl Encode for U16SizeString<'_> {
 	}
 }
 
-#[derive(Debug)]
-pub struct U32SizeString(pub String);
-
-impl U32SizeString {
-	pub fn get_hash(&self) -> u64 {
-		if self.0.is_empty() {
-			return 0;
-		}
-		let mut hasher = DefaultHasher::new();
-		self.0.hash(&mut hasher);
-		hasher.finish()
-	}
-}
-
-impl Encode for U32SizeString {
-	fn encode<E: Encoder>(&self, encoder: &mut E) -> Result<(), EncodeError> {
-		(self.0.len() as u32).encode(encoder)?;
-		encoder.writer().write(self.0.as_bytes())?;
-		Ok(())
-	}
-}
-
-bincode::impl_borrow_decode!(U32SizeString);
-
-impl<Context> Decode<Context> for U32SizeString {
-	fn decode<D: Decoder<Context = Context>>(decoder: &mut D) -> Result<Self, DecodeError> {
-		let len = u32::decode(decoder)?;
-		decoder.claim_container_read::<u8>(len as usize)?;
-		let mut vec = vec![0; len as usize];
-		decoder.reader().read(&mut vec)?;
-		match String::from_utf8(vec) {
-			Ok(result) => Ok(U32SizeString(result)),
-			Err(e) => Err(DecodeError::Utf8 {
-				inner: e.utf8_error(),
-			}),
-		}
-	}
-}
-
-/// The two fields every version shares. Read first, then the file is rewound
-/// and the rest of it decoded by whichever version's reader takes over.
-#[derive(Decode, Debug)]
-pub struct UTracyMagic {
-	pub signature: u64,
-	pub version: u32,
-}
-
-#[derive(Decode, Debug)]
-pub struct UTracyHeader {
-	// already read as a UTracyMagic before this decodes, and kept so the rest
-	// of the layout lands at the right offsets
-	_signature: u64,
-	_version: u32,
-	_padding0: u32,
-	pub multiplier: f64,
-	pub init_begin: u64,
-	pub init_end: u64,
-	_delay: u64,
-	pub resolution: u64,
-	pub epoch: u64,
-	pub exec_time: u64,
-	pub process_id: u64,
-	pub sampling_period: u64,
-	pub flags: u8,
-	pub cpu_arch: u8,
-	pub cpu_manufacturer: [u8; 12],
-	_padding1: [u8; 2],
-	pub cpu_id: u32,
-	pub program_name: [u8; 64],
-	pub host_info: [u8; 1024],
-	_padding2: [u8; 4],
-}
-
-#[derive(Decode, Debug)]
-pub struct UTracySourceLocation {
-	pub name: U32SizeString,
-	pub function: U32SizeString,
-	pub file: U32SizeString,
-	pub line: u32,
-	pub color: [u8; 4],
-}
-
 #[derive(Encode, Copy, Clone, Debug)]
 pub struct SourceLocation {
 	pub name: u64,
@@ -133,84 +37,6 @@ pub struct SourceLocation {
 	pub color_r: u8,
 	pub color_g: u8,
 	pub color_b: u8,
-}
-
-#[derive(FromPrimitive, ToPrimitive, Copy, Clone, Debug)]
-pub enum EventType {
-	Begin = 15,
-	End = 17,
-	Color = 62,
-	Mark = 64,
-}
-
-bincode::impl_borrow_decode!(EventType);
-
-impl<Context> Decode<Context> for EventType {
-	fn decode<D: Decoder<Context = Context>>(decoder: &mut D) -> Result<Self, DecodeError> {
-		let value = u8::decode(decoder)?;
-		match EventType::from_u8(value) {
-			None => Err(DecodeError::UnexpectedVariant {
-				type_name: "event_type",
-				allowed: &Allowed(&[15, 17, 62, 64]),
-				found: value.into(),
-			}),
-			Some(v) => Ok(v),
-		}
-	}
-}
-
-#[derive(Decode, Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub struct EventZoneBegin {
-	pub thread_id: u32,
-	pub source_location: u32,
-	pub timestamp: u64,
-}
-
-#[derive(Decode, Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub struct EventZoneEnd {
-	pub thread_id: u32,
-	_padding: u32,
-	pub timestamp: u64,
-}
-
-#[derive(Decode, Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub struct EventZoneColor {
-	pub thread_id: u32,
-	pub color: [u8; 4],
-	pub padding: u64,
-}
-
-#[derive(Decode, Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub struct EventFrameMark {
-	pub name: u32,
-	_padding: u32,
-	pub timestamp: u64,
-}
-
-pub union Event {
-	pub begin: EventZoneBegin,
-	pub end: EventZoneEnd,
-	pub color: EventZoneColor,
-	pub mark: EventFrameMark,
-}
-
-bincode::impl_borrow_decode!(Event);
-
-impl<Context> Decode<Context> for Event {
-	fn decode<D: Decoder<Context = Context>>(decoder: &mut D) -> Result<Self, DecodeError> {
-		EventZoneBegin::decode(decoder).map(|t| Event { begin: t })
-	}
-}
-
-#[derive(Decode)]
-pub struct UTracyEvent {
-	pub event_type: EventType,
-	_padding: [u8; 7],
-	pub event: Event,
 }
 
 #[derive(FromPrimitive, ToPrimitive, Copy, Clone, Debug)]
@@ -240,7 +66,7 @@ impl<W: Write> Writer for WriterBox<'_, W> {
 	}
 }
 
-#[derive(Encode, Decode, Debug)]
+#[derive(Encode, Debug)]
 pub struct NetworkHeader {
 	pub multiplier: f64,
 	pub init_begin: u64,

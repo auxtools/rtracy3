@@ -577,12 +577,25 @@ impl<'l> Replay<'l> {
 		self.catalog
 	}
 
-	pub fn gap_location(&self, id: u64) -> Option<SourceLocation> {
+	fn gap_location(&self, id: u64) -> Option<SourceLocation> {
 		self.gap_locations.get(&id).copied()
 	}
 
-	pub fn gap_string(&self, pointer: u64) -> Option<&str> {
+	fn gap_string(&self, pointer: u64) -> Option<&str> {
 		self.gap_strings.get(&pointer).map(String::as_str)
+	}
+
+	/// What Tracy gets back when it asks about a string pointer. A gap's label
+	/// belongs to this replay; everything else comes from the shared catalog.
+	pub fn string(&self, pointer: u64) -> Option<String> {
+		self.gap_string(pointer)
+			.map(str::to_owned)
+			.or_else(|| self.catalog.strings.get(&pointer).cloned())
+	}
+
+	pub fn source_location(&self, pointer: u64) -> Option<SourceLocation> {
+		self.gap_location(pointer)
+			.or_else(|| self.catalog.source_location(pointer))
 	}
 
 	fn begin(&mut self, ts: u64, location: u64) {

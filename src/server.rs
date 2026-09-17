@@ -1,47 +1,32 @@
 use std::{
-	collections::HashMap,
 	io::{BufReader, BufWriter, ErrorKind, Write},
 	net::{Shutdown, TcpStream},
 	thread::sleep,
 	time::Duration,
 };
 
-use bincode::{
-	Encode,
-	de::read::Reader,
-	error::{DecodeError, DecodeError::Io},
-};
+use bincode::{Encode, de::read::Reader, error::DecodeError::Io};
 use lz4::block::compress;
 
 use crate::{
-	reader::ReadWrapper,
 	structs::{
-		BINCODE_CONFIG, EventType, HandshakeStatus, NetworkFrameMark, NetworkHeader,
+		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader,
 		NetworkMessageSourceLocation, NetworkMessageString, NetworkQuery, NetworkSourceCode,
 		NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32,
 		NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16, NetworkZoneEnd32,
 		PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION, QueryResponseType,
-		ServerQueryType, SourceLocation, U16SizeString, UTracyEvent, UTracyHeader, WriterBox,
+		ServerQueryType, U16SizeString, WriterBox,
 	},
 	v3,
 };
 
-/// Where a source location or a string pointer resolves. The two file versions
-/// keep them in different places, so the query loop asks through this.
-trait Lookup {
-	fn string(&self, pointer: u64) -> Option<String>;
-	fn source_location(&self, pointer: u64) -> Option<SourceLocation>;
-}
-
 /// The socket half of a client: buffering, compression, Tracy's delta
-/// timestamps, and the query loop. Both file versions push through one of
-/// these.
+/// timestamps, and the query loop.
 struct Wire<'l> {
 	socket: &'l TcpStream,
 	reader: BufReader<&'l TcpStream>,
 	writer: BufWriter<&'l TcpStream>,
 	encoder: WriterBox<'l, Vec<u8>>,
-	last_thread_id: u32,
 	timestamp: i64,
 }
 
@@ -128,25 +113,9 @@ impl Wire<'_> {
 		Ok(())
 	}
 
-	fn check_thread(&mut self, thread_id: u32) {
-		if self.last_thread_id != thread_id {
-			self.last_thread_id = thread_id;
-			self.timestamp = 0;
-			bincode::encode_into_writer(
-				NetworkThreadContext {
-					query_type: QueryResponseType::ThreadContext,
-					thread_id,
-				},
-				&mut self.encoder,
-				BINCODE_CONFIG,
-			)
-			.unwrap();
-		}
-	}
-
 	/// Answers everything the client is currently asking for. `false` once it
 	/// has hung up or asked to terminate.
-	fn drain_queries(&mut self, lookup: &dyn Lookup) -> Result<bool, String> {
+	fn drain_queries(&mut self, replay: &v3::Replay<'_>) -> Result<bool, String> {
 		loop {
 			let mut buffer = [0u8; 13];
 			let result = self.reader.read(&mut buffer);
@@ -167,7 +136,7 @@ impl Wire<'_> {
 					return Ok(false);
 				}
 				ServerQueryType::ServerQueryString => {
-					let string = lookup
+					let string = replay
 						.string(request.pointer)
 						.unwrap_or_else(|| "Unkn".into());
 
@@ -186,7 +155,7 @@ impl Wire<'_> {
 					})?;
 				}
 				ServerQueryType::ServerQuerySourceLocation => {
-					let Some(location) = lookup.source_location(request.pointer) else {
+					let Some(location) = replay.source_location(request.pointer) else {
 						println!("Unknown source location {}", request.pointer);
 						continue;
 					};
@@ -221,7 +190,7 @@ impl Wire<'_> {
 	/// Everything is sent, so hang around while Tracy resolves the names it has
 	/// not asked about yet. It only asks once it has parsed the zones, so
 	/// cutting this short leaves every name in the trace reading `???`.
-	fn wait_out_queries(&mut self, lookup: &dyn Lookup) -> Result<(), String> {
+	fn wait_out_queries(&mut self, replay: &v3::Replay<'_>) -> Result<(), String> {
 		self.flush_buffer()?;
 		const PATIENCE: Duration = Duration::from_secs(20);
 		let step = Duration::from_millis(10);
@@ -230,7 +199,7 @@ impl Wire<'_> {
 			PATIENCE.as_secs()
 		);
 		for _ in 0..PATIENCE.div_duration_f64(step) as u32 {
-			if !self.drain_queries(lookup)? {
+			if !self.drain_queries(replay)? {
 				return Ok(());
 			}
 			sleep(step);
@@ -275,162 +244,7 @@ fn handshake(
 	Ok((reader, writer))
 }
 
-struct V2Lookup<'l> {
-	locations: &'l Vec<SourceLocation>,
-	strings: &'l HashMap<u64, String>,
-}
-
-impl Lookup for V2Lookup<'_> {
-	fn string(&self, pointer: u64) -> Option<String> {
-		self.strings.get(&pointer).cloned()
-	}
-
-	fn source_location(&self, pointer: u64) -> Option<SourceLocation> {
-		self.locations.get(pointer as usize).copied()
-	}
-}
-
-struct ServerContext<'l> {
-	wire: Wire<'l>,
-	lookup: V2Lookup<'l>,
-	events_data: ReadWrapper<'static>,
-	skip_frames: u64,
-	limit_frames: u64,
-}
-
-impl ServerContext<'_> {
-	fn process_client(&mut self) -> Result<(), String> {
-		self.wire
-			.socket
-			.set_nonblocking(true)
-			.map_err(|e| format!("{e}"))?;
-		let mut read_event = 0;
-		let mut frame = 0;
-		loop {
-			let e1: Result<UTracyEvent, DecodeError> =
-				bincode::decode_from_reader(&mut self.events_data, BINCODE_CONFIG);
-			if e1.is_err() {
-				println!("Reached end of file");
-				break;
-			}
-			let event = e1.unwrap();
-			unsafe {
-				match event.event_type {
-					EventType::Begin => {
-						if frame > self.skip_frames {
-							self.wire.check_thread(event.event.begin.thread_id);
-							self.wire.send_zone_begin(
-								event.event.begin.timestamp as i64,
-								event.event.begin.source_location.into(),
-							)?;
-						}
-					}
-					EventType::End => {
-						if frame > self.skip_frames {
-							self.wire.check_thread(event.event.begin.thread_id);
-							self.wire.send_zone_end(event.event.end.timestamp as i64)?;
-						}
-					}
-					EventType::Color => {
-						if frame > self.skip_frames {
-							self.wire.check_thread(event.event.begin.thread_id);
-							self.wire.send_message(NetworkZoneColor {
-								query_type: QueryResponseType::ZoneColor,
-								color_r: event.event.color.color[0],
-								color_g: event.event.color.color[1],
-								color_b: event.event.color.color[2],
-							})?;
-						}
-					}
-					EventType::Mark => {
-						frame += 1;
-						if frame > self.skip_frames {
-							self.wire.send_message(NetworkFrameMark {
-								query_type: QueryResponseType::FrameMarkMsg,
-								timestamp: event.event.mark.timestamp,
-								name: 0,
-							})?;
-						}
-						if frame > self.skip_frames + self.limit_frames {
-							break;
-						}
-					}
-				}
-			}
-			read_event += 1;
-			if read_event > 10000 {
-				self.wire.flush_buffer()?;
-				self.wire.drain_queries(&self.lookup)?;
-				read_event = 0;
-			}
-		}
-		self.wire.wait_out_queries(&self.lookup)
-	}
-}
-
 pub fn handle_client(
-	stream: TcpStream,
-	header: &UTracyHeader,
-	locations: &Vec<SourceLocation>,
-	strings: &HashMap<u64, String>,
-	events_data: ReadWrapper<'static>,
-	skip_frames: u32,
-	limit_frames: u32,
-) -> Result<(), String> {
-	let (reader, writer) = handshake(&stream, NetworkHeader {
-		multiplier: header.multiplier,
-		init_begin: header.init_begin,
-		init_end: header.init_end,
-		resolution: header.resolution,
-		epoch: header.epoch,
-		exec_time: header.exec_time,
-		process_id: header.process_id,
-		sampling_period: header.sampling_period,
-		flags: header.flags,
-		cpu_arch: header.cpu_arch,
-		cpu_manufacturer: header.cpu_manufacturer,
-		cpu_id: header.cpu_id,
-		program_name: header.program_name,
-		host_info: header.host_info,
-	})?;
-
-	let mut buffer = Vec::new();
-	let mut context = ServerContext {
-		wire: Wire {
-			socket: &stream,
-			reader,
-			writer,
-			encoder: WriterBox(&mut buffer),
-			last_thread_id: 0,
-			timestamp: 0,
-		},
-		lookup: V2Lookup { locations, strings },
-		events_data,
-		skip_frames: skip_frames.into(),
-		limit_frames: limit_frames.into(),
-	};
-	context.process_client()?;
-	stream
-		.shutdown(Shutdown::Both)
-		.map_err(|e| format!("{e}"))?;
-
-	Ok(())
-}
-
-impl Lookup for v3::Replay<'_> {
-	fn string(&self, pointer: u64) -> Option<String> {
-		self.gap_string(pointer)
-			.map(str::to_owned)
-			.or_else(|| self.catalog().strings.get(&pointer).cloned())
-	}
-
-	fn source_location(&self, pointer: u64) -> Option<SourceLocation> {
-		self.gap_location(pointer)
-			.or_else(|| self.catalog().source_location(pointer))
-	}
-}
-
-pub fn handle_client_v3(
 	stream: TcpStream,
 	header: &v3::Header,
 	mut replay: v3::Replay<'_>,
@@ -446,15 +260,17 @@ pub fn handle_client_v3(
 		reader,
 		writer,
 		encoder: WriterBox(&mut buffer),
-		last_thread_id: 0,
 		timestamp: 0,
 	};
 	wire.socket
 		.set_nonblocking(true)
 		.map_err(|e| format!("{e}"))?;
-	// v3 records carry no thread id, because only BYOND's game thread produces
+	// records carry no thread id, because only BYOND's game thread produces
 	// events. Tracy still has to be told which thread it is looking at, once.
-	wire.check_thread(1);
+	wire.send_message(NetworkThreadContext {
+		query_type: QueryResponseType::ThreadContext,
+		thread_id: 1,
+	})?;
 
 	let mut sent: u64 = 0;
 	while let Some(out) = replay.next() {
