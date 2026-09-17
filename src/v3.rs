@@ -1,0 +1,958 @@
+//! Reads `.utracy` v3, the format `crates/byond_tracy` writes.
+//!
+//! `profiling/utracy_v3.md` in the byond-re repo is the contract. This reader
+//! was written from it rather than from the writer, so a bug on one side cannot
+//! hide behind a matching bug on the other.
+//!
+//! v3 is a header plus a run of independent zstd chunks. Nothing points back
+//! into the file, so a capture cut short by a crash still reads up to its last
+//! whole chunk.
+
+use std::{
+	collections::{HashMap, VecDeque},
+	fs::File,
+	hash::{DefaultHasher, Hash, Hasher},
+	io::{self, BufReader, Read, Seek, SeekFrom},
+	path::{Path, PathBuf},
+};
+
+use crate::structs::{NetworkHeader, SourceLocation};
+
+pub const VERSION: u32 = 3;
+pub const MAGIC: &[u8; 8] = b"utracydm";
+
+const TAG_PROC_CATALOG: u8 = 1;
+const TAG_ZONE_BEGIN: u8 = 2;
+const TAG_ZONE_END: u8 = 3;
+const TAG_FRAME_MARK: u8 = 4;
+const TAG_GAP: u8 = 5;
+const TAG_END_OF_CAPTURE: u8 = 6;
+
+const REASON_RUNTIME_ERROR: u8 = 1;
+const REASON_DEOPTED: u8 = 3;
+const REASON_CUT: u8 = 4;
+const KIND_ENGINE: u8 = 3;
+const NO_LINE: u32 = u32::MAX;
+
+/// Tag bits on a location id, so proc zones, engine zones and gap zones share
+/// one number space without a table big enough to hold all three.
+const TAG_BITS: u32 = 3;
+const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
+const TAG_ENGINE: u64 = 3;
+const TAG_GAP_ZONE: u64 = 4;
+
+const COLOR_INTERPRETED: [u8; 3] = [0xAF, 0x44, 0x44];
+const COLOR_RESUMED: [u8; 3] = [0x44, 0x44, 0xAF];
+const COLOR_JIT: [u8; 3] = [0x44, 0xAF, 0xAF];
+const COLOR_ENGINE: [u8; 3] = [0x44, 0xAF, 0x44];
+const COLOR_GAP: [u8; 3] = [0x66, 0x66, 0x66];
+/// Recolored as the zone closes: the compiled body ran part way and handed the
+/// rest of the frame to the interpreter.
+const COLOR_DEOPTED: [u8; 3] = [0xFF, 0x88, 0x00];
+/// Recolored as the zone closes: a DM runtime error unwound through it.
+const COLOR_ERROR: [u8; 3] = [0xFF, 0x22, 0x22];
+/// Recolored as the zone closes: the capture stopped while it was still open,
+/// so its right-hand edge is the stop, not a return. Every clean capture ends
+/// with a few of these, and uncolored they would read as procs that finished.
+const COLOR_CUT: [u8; 3] = [0x70, 0x70, 0x70];
+
+const ENGINE_NAMES: [&str; 3] = ["server_tick", "send_maps", "dmeow compile"];
+/// Stands in for an engine zone from a writer newer than this reader.
+const ENGINE_UNKNOWN: &str = "engine";
+
+pub struct Header {
+	pub ns_per_tsc: f64,
+	pub resolution_ns: u64,
+	pub epoch_unix_ns: u64,
+	pub epoch_tsc: u64,
+	pub byond_version: u32,
+	pub byond_build: u32,
+	pub platform: u8,
+	pub dmeow_linked: bool,
+	pub profiler_version: String,
+	pub header_len: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Record {
+	Catalog {
+		proc_id: u32,
+		path: String,
+		file: String,
+		line: u32,
+	},
+	Begin {
+		ts: u64,
+		loc_id: u32,
+		kind: u8,
+	},
+	End {
+		ts: u64,
+		reason: u8,
+	},
+	FrameMark {
+		ts: u64,
+	},
+	Gap {
+		ts_start: u64,
+		ts_end: u64,
+		dropped: u64,
+		frames_dropped: u64,
+	},
+	EndOfCapture {
+		ts: u64,
+	},
+}
+
+impl Record {
+	fn ts(&self) -> Option<u64> {
+		match *self {
+			Record::Catalog { .. } => None,
+			Record::Begin { ts, .. }
+			| Record::End { ts, .. }
+			| Record::FrameMark { ts }
+			| Record::EndOfCapture { ts } => Some(ts),
+			Record::Gap { ts_end, .. } => Some(ts_end),
+		}
+	}
+}
+
+/// One message for Tracy. A [`Replay`] hands these out already expanded, so the
+/// server never has to know what a gap is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Out {
+	Begin {
+		ts: u64,
+		location: u64,
+	},
+	End {
+		ts: u64,
+	},
+	/// Applies to the zone the next [`Out::End`] closes.
+	Color {
+		rgb: [u8; 3],
+	},
+	FrameMark {
+		ts: u64,
+	},
+}
+
+struct Cursor<'a> {
+	data: &'a [u8],
+	at: usize,
+}
+
+impl<'a> Cursor<'a> {
+	fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+		let out = self.data.get(self.at..self.at.checked_add(n)?)?;
+		self.at += n;
+		Some(out)
+	}
+
+	fn u8(&mut self) -> Option<u8> {
+		Some(self.take(1)?[0])
+	}
+
+	fn u16(&mut self) -> Option<u16> {
+		Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+	}
+
+	fn u32(&mut self) -> Option<u32> {
+		Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+	}
+
+	fn u64(&mut self) -> Option<u64> {
+		Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+	}
+
+	fn f64(&mut self) -> Option<f64> {
+		Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
+	}
+
+	fn string(&mut self) -> Option<String> {
+		let len = self.u16()? as usize;
+		Some(String::from_utf8_lossy(self.take(len)?).into_owned())
+	}
+
+	fn record(&mut self) -> Option<Record> {
+		Some(match self.u8()? {
+			TAG_PROC_CATALOG => Record::Catalog {
+				proc_id: self.u32()?,
+				path: self.string()?,
+				file: self.string()?,
+				line: self.u32()?,
+			},
+			TAG_ZONE_BEGIN => Record::Begin {
+				ts: self.u64()?,
+				loc_id: self.u32()?,
+				kind: self.u8()?,
+			},
+			TAG_ZONE_END => Record::End {
+				ts: self.u64()?,
+				reason: self.u8()?,
+			},
+			TAG_FRAME_MARK => Record::FrameMark { ts: self.u64()? },
+			TAG_GAP => Record::Gap {
+				ts_start: self.u64()?,
+				ts_end: self.u64()?,
+				dropped: self.u64()?,
+				frames_dropped: self.u64()?,
+			},
+			TAG_END_OF_CAPTURE => {
+				let ts = self.u64()?;
+				let _total_dropped = self.u64()?;
+				let _stop_reason = self.u8()?;
+				Record::EndOfCapture { ts }
+			}
+			// records carry no length, so there is no way to find the next one
+			_ => return None,
+		})
+	}
+}
+
+/// Takes the whole file's opening bytes, magic included.
+pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
+	let mut cursor = Cursor { data: bytes, at: 0 };
+	let short = || "utracy header ends early".to_owned();
+	if cursor.take(MAGIC.len()).ok_or_else(short)? != MAGIC {
+		return Err("not a utracy file".to_owned());
+	}
+	let version = cursor.u32().ok_or_else(short)?;
+	if version != VERSION {
+		return Err(format!("expected utracy version {VERSION}, got {version}"));
+	}
+	let header_len = u64::from(cursor.u32().ok_or_else(short)?);
+	let header = Header {
+		ns_per_tsc: cursor.f64().ok_or_else(short)?,
+		resolution_ns: cursor.u64().ok_or_else(short)?,
+		epoch_unix_ns: cursor.u64().ok_or_else(short)?,
+		epoch_tsc: cursor.u64().ok_or_else(short)?,
+		byond_version: cursor.u32().ok_or_else(short)?,
+		byond_build: cursor.u32().ok_or_else(short)?,
+		platform: cursor.u8().ok_or_else(short)?,
+		dmeow_linked: cursor.u8().ok_or_else(short)? != 0,
+		profiler_version: cursor.string().ok_or_else(short)?,
+		header_len,
+	};
+	if header.ns_per_tsc <= 0.0 {
+		return Err(format!("nonsense tsc multiplier {}", header.ns_per_tsc));
+	}
+	if header_len < cursor.at as u64 {
+		return Err(format!("header_len {header_len} is inside the header"));
+	}
+	if header_len > bytes.len() as u64 {
+		return Err(format!(
+			"header_len {header_len} is past the {} bytes read for it",
+			bytes.len()
+		));
+	}
+	Ok(header)
+}
+
+/// Walks one file's chunks, handing back a record at a time. It stops at the
+/// first chunk it cannot read in full, which is what a capture cut short by a
+/// crash looks like.
+pub struct ChunkStream {
+	file: BufReader<File>,
+	raw: Vec<u8>,
+	at: usize,
+	finished: bool,
+	next_chunk_at: u64,
+	/// Where the chunk currently being handed out starts, and how many of its
+	/// records have come out. Together they are a resume point.
+	pub chunk_start: u64,
+	pub index_in_chunk: usize,
+	/// Set when the file ended in a way the spec does not call clean.
+	pub problem: Option<String>,
+}
+
+impl ChunkStream {
+	pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
+		let mut file = BufReader::new(File::open(path)?);
+		file.seek(SeekFrom::Start(offset))?;
+		Ok(Self {
+			file,
+			raw: Vec::new(),
+			at: 0,
+			finished: false,
+			next_chunk_at: offset,
+			chunk_start: offset,
+			index_in_chunk: 0,
+			problem: None,
+		})
+	}
+
+	fn stop(&mut self, problem: Option<String>) -> bool {
+		self.finished = true;
+		self.problem = problem;
+		false
+	}
+
+	/// `false` once no further chunk can be read, for any reason.
+	fn fill(&mut self) -> bool {
+		if self.finished {
+			return false;
+		}
+		self.chunk_start = self.next_chunk_at;
+		let mut lengths = [0u8; 8];
+		match read_fully(&mut self.file, &mut lengths) {
+			Ok(true) => {}
+			Ok(false) => return self.stop(None),
+			Err(err) => return self.stop(Some(format!("read failed: {err}"))),
+		}
+		let compressed_len = u32::from_le_bytes(lengths[0..4].try_into().unwrap()) as usize;
+		let raw_len = u32::from_le_bytes(lengths[4..8].try_into().unwrap()) as usize;
+		let mut compressed = vec![0u8; compressed_len];
+		match read_fully(&mut self.file, &mut compressed) {
+			Ok(true) => {}
+			// the writer was still mid-chunk when the process died
+			Ok(false) => return self.stop(None),
+			Err(err) => return self.stop(Some(format!("read failed: {err}"))),
+		}
+		match zstd::bulk::decompress(&compressed, raw_len) {
+			Ok(raw) => {
+				self.next_chunk_at += 8 + compressed_len as u64;
+				self.raw = raw;
+				self.at = 0;
+				self.index_in_chunk = 0;
+				true
+			}
+			Err(err) => self.stop(Some(format!("a chunk would not decompress: {err}"))),
+		}
+	}
+}
+
+impl Iterator for ChunkStream {
+	type Item = Record;
+
+	fn next(&mut self) -> Option<Record> {
+		while self.at >= self.raw.len() {
+			if !self.fill() {
+				return None;
+			}
+		}
+		let mut cursor = Cursor {
+			data: &self.raw,
+			at: self.at,
+		};
+		match cursor.record() {
+			Some(record) => {
+				self.at = cursor.at;
+				self.index_in_chunk += 1;
+				Some(record)
+			}
+			None => {
+				self.stop(Some(
+					"a chunk holds a record this reader cannot read".to_owned(),
+				));
+				None
+			}
+		}
+	}
+}
+
+/// `false` when the file ran out before `buf` was full.
+fn read_fully(file: &mut BufReader<File>, buf: &mut [u8]) -> io::Result<bool> {
+	let mut filled = 0;
+	while filled < buf.len() {
+		match file.read(&mut buf[filled..])? {
+			0 => return Ok(false),
+			read => filled += read,
+		}
+	}
+	Ok(true)
+}
+
+#[derive(Clone, Copy)]
+struct Proc {
+	path: u64,
+	file: u64,
+	line: u32,
+}
+
+/// The proc table, the strings Tracy asks for by pointer, and where in the file
+/// the first zone lives. Read once and shared by every connection.
+pub struct Catalog {
+	procs: HashMap<u32, Proc>,
+	pub strings: HashMap<u64, String>,
+	engine: [u64; ENGINE_NAMES.len() + 1],
+	pub events_chunk_at: u64,
+	pub skip_records: usize,
+}
+
+/// A string's "pointer" is its hash, so a collision between two different
+/// strings would hand Tracy the wrong text. Walk to the next free slot.
+fn intern(strings: &mut HashMap<u64, String>, text: &str) -> u64 {
+	if text.is_empty() {
+		return 0;
+	}
+	let pointer = free_slot(text, |at| strings.get(&at).is_some_and(|held| held != text));
+	strings.insert(pointer, text.to_owned());
+	pointer
+}
+
+fn free_slot(text: &str, taken: impl Fn(u64) -> bool) -> u64 {
+	let mut hasher = DefaultHasher::new();
+	text.hash(&mut hasher);
+	let mut pointer = hasher.finish().max(1);
+	while taken(pointer) {
+		pointer += 1;
+	}
+	pointer
+}
+
+impl Catalog {
+	/// Reads every ProcCatalog record. The spec puts them before any other
+	/// record, so this stops at the first record that is not one.
+	pub fn load(path: &Path, header: &Header) -> io::Result<(Self, Option<String>)> {
+		let mut stream = ChunkStream::open(path, header.header_len)?;
+		let mut procs = HashMap::new();
+		let mut strings = HashMap::new();
+		strings.insert(0, String::new());
+		let (mut events_chunk_at, mut skip_records) = (stream.chunk_start, 0);
+		while let Some(record) = stream.next() {
+			events_chunk_at = stream.chunk_start;
+			let Record::Catalog {
+				proc_id,
+				path,
+				file,
+				line,
+			} = record
+			else {
+				// this record belongs to the replay, so a client starts on it
+				skip_records = stream.index_in_chunk - 1;
+				break;
+			};
+			procs.insert(proc_id, Proc {
+				path: intern(&mut strings, &path),
+				file: intern(&mut strings, &file),
+				// a line of 0 is Tracy's "no line", which is what an absent
+				// line marker means here too
+				line: if line == NO_LINE { 0 } else { line },
+			});
+			skip_records = stream.index_in_chunk;
+		}
+		let mut engine = [0u64; ENGINE_NAMES.len() + 1];
+		for (slot, name) in engine
+			.iter_mut()
+			.zip(ENGINE_NAMES.iter().chain([&ENGINE_UNKNOWN]))
+		{
+			*slot = intern(&mut strings, name);
+		}
+		Ok((
+			Self {
+				procs,
+				strings,
+				engine,
+				events_chunk_at,
+				skip_records,
+			},
+			stream.problem,
+		))
+	}
+
+	pub fn procs(&self) -> usize {
+		self.procs.len()
+	}
+
+	/// `None` for a gap zone, which belongs to one client rather than the file.
+	pub fn source_location(&self, id: u64) -> Option<SourceLocation> {
+		let payload = id >> TAG_BITS;
+		let (function, file, line, color) = match id & TAG_MASK {
+			TAG_GAP_ZONE => return None,
+			TAG_ENGINE => {
+				let slot = usize::try_from(payload).unwrap_or(usize::MAX);
+				(
+					self.engine[slot.min(ENGINE_NAMES.len())],
+					0,
+					0,
+					COLOR_ENGINE,
+				)
+			}
+			tag => {
+				let color = match tag {
+					0 => COLOR_INTERPRETED,
+					1 => COLOR_RESUMED,
+					_ => COLOR_JIT,
+				};
+				let proc = self
+					.procs
+					.get(&u32::try_from(payload).unwrap_or(u32::MAX))
+					.copied()
+					.unwrap_or(Proc {
+						path: 0,
+						file: 0,
+						line: 0,
+					});
+				(proc.path, proc.file, proc.line, color)
+			}
+		};
+		Some(SourceLocation {
+			// Tracy names a zone after `function` when `name` is empty, which
+			// is how a proc path should read
+			name: 0,
+			function,
+			file,
+			line,
+			color_r: color[0],
+			color_g: color[1],
+			color_b: color[2],
+		})
+	}
+}
+
+fn location_id(loc_id: u32, kind: u8) -> u64 {
+	let tag = if kind >= KIND_ENGINE {
+		TAG_ENGINE
+	} else {
+		u64::from(kind)
+	};
+	(u64::from(loc_id) << TAG_BITS) | tag
+}
+
+/// Turns the file's records into the messages Tracy gets. It owns the two
+/// things a gap needs - closing every zone still open, and keeping the tick
+/// count honest across the ticks nobody recorded - and the skip/limit window,
+/// so the depth it closes is exactly what Tracy has open.
+pub struct Replay<'l> {
+	stream: ChunkStream,
+	catalog: &'l Catalog,
+	pending: VecDeque<Out>,
+	open: u32,
+	last_ts: u64,
+	skip: u64,
+	last_frame: u64,
+	gap_locations: HashMap<u64, SourceLocation>,
+	gap_strings: HashMap<u64, String>,
+	gaps: u64,
+	done: bool,
+	pub frame: u64,
+	pub clean_end: bool,
+}
+
+impl<'l> Replay<'l> {
+	pub fn new(stream: ChunkStream, catalog: &'l Catalog, skip: u64, limit: u64) -> Self {
+		Self {
+			stream,
+			catalog,
+			pending: VecDeque::new(),
+			open: 0,
+			last_ts: 0,
+			skip,
+			last_frame: skip.saturating_add(limit),
+			gap_locations: HashMap::new(),
+			gap_strings: HashMap::new(),
+			gaps: 0,
+			done: false,
+			frame: 0,
+			clean_end: false,
+		}
+	}
+
+	pub fn problem(&self) -> Option<&str> {
+		self.stream.problem.as_deref()
+	}
+
+	pub fn catalog(&self) -> &Catalog {
+		self.catalog
+	}
+
+	pub fn gap_location(&self, id: u64) -> Option<SourceLocation> {
+		self.gap_locations.get(&id).copied()
+	}
+
+	pub fn gap_string(&self, pointer: u64) -> Option<&str> {
+		self.gap_strings.get(&pointer).map(String::as_str)
+	}
+
+	fn begin(&mut self, ts: u64, location: u64) {
+		self.open += 1;
+		self.pending.push_back(Out::Begin { ts, location });
+	}
+
+	fn end(&mut self, ts: u64) {
+		if self.open == 0 {
+			return;
+		}
+		self.open -= 1;
+		self.pending.push_back(Out::End { ts });
+	}
+
+	fn close_all(&mut self, ts: u64) {
+		while self.open > 0 {
+			self.end(ts);
+		}
+	}
+
+	/// Every zone open at `ts_start` really ended around there - its end was
+	/// one of the records thrown away - so leaving them open would stretch them
+	/// across the rest of the capture in Tracy.
+	fn gap(&mut self, ts_start: u64, ts_end: u64, dropped: u64, frames_dropped: u64, live: bool) {
+		if live {
+			self.close_all(ts_start);
+			let label =
+				format!("capture gap: {dropped} events and {frames_dropped} ticks thrown away");
+			let pointer = free_slot(&label, |at| {
+				self.catalog.strings.contains_key(&at) || self.gap_strings.contains_key(&at)
+			});
+			let id = (self.gaps << TAG_BITS) | TAG_GAP_ZONE;
+			self.gap_locations.insert(id, SourceLocation {
+				name: 0,
+				function: pointer,
+				file: 0,
+				line: 0,
+				color_r: COLOR_GAP[0],
+				color_g: COLOR_GAP[1],
+				color_b: COLOR_GAP[2],
+			});
+			self.gap_strings.insert(pointer, label);
+			self.gaps += 1;
+			self.begin(ts_start, id);
+			self.end(ts_end);
+		}
+		self.frame += frames_dropped;
+	}
+}
+
+impl Iterator for Replay<'_> {
+	type Item = Out;
+
+	fn next(&mut self) -> Option<Out> {
+		loop {
+			if let Some(out) = self.pending.pop_front() {
+				return Some(out);
+			}
+			if self.done {
+				return None;
+			}
+			let Some(record) = self.stream.next() else {
+				self.done = true;
+				return None;
+			};
+			if let Some(ts) = record.ts() {
+				self.last_ts = ts;
+			}
+			// records before the skip point are neither sent nor counted
+			let live = self.frame > self.skip;
+			match record {
+				Record::Catalog { .. } => {}
+				Record::Begin { ts, loc_id, kind } => {
+					if live {
+						self.begin(ts, location_id(loc_id, kind));
+					}
+				}
+				Record::End { ts, reason } => {
+					if live {
+						match reason {
+							REASON_RUNTIME_ERROR => {
+								self.pending.push_back(Out::Color { rgb: COLOR_ERROR });
+							}
+							REASON_DEOPTED => {
+								self.pending.push_back(Out::Color { rgb: COLOR_DEOPTED });
+							}
+							REASON_CUT => {
+								self.pending.push_back(Out::Color { rgb: COLOR_CUT });
+							}
+							_ => {}
+						}
+						self.end(ts);
+					}
+				}
+				Record::FrameMark { ts } => {
+					self.frame += 1;
+					if self.frame > self.skip && self.frame <= self.last_frame {
+						self.pending.push_back(Out::FrameMark { ts });
+					}
+				}
+				Record::Gap {
+					ts_start,
+					ts_end,
+					dropped,
+					frames_dropped,
+				} => self.gap(ts_start, ts_end, dropped, frames_dropped, live),
+				Record::EndOfCapture { ts } => {
+					self.close_all(ts);
+					self.clean_end = true;
+					self.done = true;
+				}
+			}
+			if !self.done && self.frame > self.last_frame {
+				let ts = self.last_ts;
+				self.close_all(ts);
+				self.done = true;
+			}
+		}
+	}
+}
+
+fn fixed<const N: usize>(text: &str) -> [u8; N] {
+	let mut out = [0u8; N];
+	let bytes = text.as_bytes();
+	let len = bytes.len().min(N - 1);
+	out[..len].copy_from_slice(&bytes[..len]);
+	out
+}
+
+/// The welcome message Tracy expects. v3 does not carry most of these, so what
+/// is not in the file is either derived or left at zero, the same way the C
+/// profiler leaves its own placeholders.
+pub fn network_header(header: &Header) -> NetworkHeader {
+	let epoch_seconds = header.epoch_unix_ns / 1_000_000_000;
+	NetworkHeader {
+		multiplier: header.ns_per_tsc,
+		// v3 has no separate init bounds, so both sit at the one TSC reading
+		// the file does pin to a wall clock
+		init_begin: header.epoch_tsc,
+		init_end: header.epoch_tsc,
+		// Tracy wants this in counter ticks, the way the C profiler measured
+		// it, while v3 stores it already converted to nanoseconds
+		resolution: ((header.resolution_ns as f64 / header.ns_per_tsc) as u64).max(1),
+		epoch: epoch_seconds,
+		exec_time: epoch_seconds,
+		process_id: 0,
+		sampling_period: 0,
+		flags: 0,
+		// BYOND is a 32-bit x86 process
+		cpu_arch: 1,
+		cpu_manufacturer: [0; 12],
+		cpu_id: 0,
+		program_name: fixed(&format!(
+			"DreamDaemon {}.{}",
+			header.byond_version, header.byond_build
+		)),
+		host_info: fixed(&format!(
+			"byond_tracy {} on {}\ndmeow: {}\n",
+			header.profiler_version,
+			if header.platform == 0 {
+				"Windows"
+			} else {
+				"Linux"
+			},
+			if header.dmeow_linked {
+				"linked in, so JIT zones can appear"
+			} else {
+				"not loaded"
+			}
+		)),
+	}
+}
+
+/// Everything a client needs, read once at startup.
+pub struct Capture {
+	pub path: PathBuf,
+	pub header: Header,
+	pub catalog: Catalog,
+}
+
+impl Capture {
+	pub fn open(path: PathBuf) -> Result<(Self, Option<String>), String> {
+		let mut opening = [0u8; 1024];
+		let read = File::open(&path)
+			.and_then(|mut file| file.read(&mut opening))
+			.map_err(|err| format!("{err}"))?;
+		let header = read_header(&opening[..read])?;
+		let (catalog, problem) =
+			Catalog::load(&path, &header).map_err(|err| format!("reading the catalog: {err}"))?;
+		Ok((
+			Self {
+				path,
+				header,
+				catalog,
+			},
+			problem,
+		))
+	}
+
+	/// A fresh stream positioned at the first record that is not a catalog
+	/// entry, so a second connection does not decompress the catalog again.
+	pub fn replay(&self, skip: u64, limit: u64) -> io::Result<Replay<'_>> {
+		let mut stream = ChunkStream::open(&self.path, self.catalog.events_chunk_at)?;
+		for _ in 0..self.catalog.skip_records {
+			stream.next();
+		}
+		Ok(Replay::new(stream, &self.catalog, skip, limit))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{fs, path::PathBuf};
+
+	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, Out};
+
+	/// Built by `crates/byond_tracy/src/fixture.rs`: three chunks, one gap that
+	/// swallowed three ticks, and a zone the stop cut.
+	const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/capture.utracy");
+
+	fn capture(bytes: &[u8], name: &str) -> Capture {
+		let path: PathBuf = std::env::temp_dir().join(name);
+		fs::write(&path, bytes).unwrap();
+		let (capture, problem) = Capture::open(path).unwrap();
+		assert_eq!(problem, None, "the catalog should read cleanly");
+		capture
+	}
+
+	fn marks(out: &[Out]) -> usize {
+		out.iter()
+			.filter(|item| matches!(item, Out::FrameMark { .. }))
+			.count()
+	}
+
+	fn assert_balanced(out: &[Out]) {
+		let mut open = 0i32;
+		for item in out {
+			match item {
+				Out::Begin { .. } => open += 1,
+				Out::End { .. } => open -= 1,
+				_ => {}
+			}
+			assert!(open >= 0, "an end with no begin");
+		}
+		assert_eq!(open, 0, "a zone was left open");
+	}
+
+	#[test]
+	fn the_header_and_catalog_read_back() {
+		let capture = capture(FIXTURE, "rtracy_v3_header.utracy");
+		assert_eq!(capture.header.byond_build, 1687);
+		assert!(capture.header.dmeow_linked);
+		assert_eq!(capture.catalog.procs(), 3);
+		// the catalog fills its own chunk, so a client starts on the next one
+		assert_eq!(capture.catalog.skip_records, 0);
+		assert!(capture.catalog.events_chunk_at > capture.header.header_len);
+	}
+
+	#[test]
+	fn a_gap_closes_what_it_swallowed_and_keeps_the_tick_count() {
+		let capture = capture(FIXTURE, "rtracy_v3_gap.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert!(replay.clean_end);
+		assert_balanced(&out);
+
+		// four marks are in the file; the gap accounts for the other three
+		assert_eq!(marks(&out), 4);
+		assert_eq!(replay.frame, 7);
+
+		// the first gap's id: ordinal 0 shifted over its tag
+		let gap_id = super::TAG_GAP_ZONE;
+		let gap_at = out
+			.iter()
+			.position(|item| {
+				*item
+					== Out::Begin {
+						ts: 4_000,
+						location: gap_id,
+					}
+			})
+			.expect("no gap zone");
+		// the tick that was open when the ring filled gets closed first
+		assert_eq!(out[gap_at - 1], Out::End { ts: 4_000 });
+		assert_eq!(out[gap_at + 1], Out::End { ts: 8_000 });
+		let location = replay.gap_location(gap_id).unwrap();
+		assert_eq!(
+			replay.gap_string(location.function),
+			Some("capture gap: 11 events and 3 ticks thrown away")
+		);
+	}
+
+	#[test]
+	fn an_abnormal_end_recolors_the_zone_it_closes() {
+		let capture = capture(FIXTURE, "rtracy_v3_colors.utracy");
+		let colors: Vec<[u8; 3]> = capture
+			.replay(0, u64::MAX)
+			.unwrap()
+			.filter_map(|item| match item {
+				Out::Color { rgb } => Some(rgb),
+				_ => None,
+			})
+			.collect();
+		// the last one is the zone byond_tracy_stop cut, which has to stop
+		// looking like a proc that returned at stop time
+		assert_eq!(colors, vec![COLOR_DEOPTED, COLOR_ERROR, COLOR_CUT]);
+	}
+
+	#[test]
+	fn a_skip_before_a_gap_still_shows_it() {
+		let capture = capture(FIXTURE, "rtracy_v3_skip_before.utracy");
+		// skipping tick 1 leaves tick 2 - the one open when the ring filled -
+		// on the wire, so the gap has a zone to close and one to show
+		let mut replay = capture.replay(1, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(marks(&out), 3);
+		assert_balanced(&out);
+		let gap_at = out
+			.iter()
+			.position(|item| {
+				*item
+					== Out::Begin {
+						ts: 4_000,
+						location: super::TAG_GAP_ZONE,
+					}
+			})
+			.expect("no gap zone");
+		assert_eq!(out[gap_at - 1], Out::End { ts: 4_000 });
+	}
+
+	#[test]
+	fn skipping_past_a_gap_still_counts_ticks() {
+		let capture = capture(FIXTURE, "rtracy_v3_skip.utracy");
+		// ticks 1 and 2 are written, the gap stands for ticks 3, 4 and 5, so
+		// skipping 4 has to land on the written tick 6
+		let mut replay = capture.replay(4, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(marks(&out), 2);
+		assert_eq!(out.first(), Some(&Out::FrameMark { ts: 8_000 }));
+		assert_balanced(&out);
+		// the gap itself is behind the skip point, so it emits nothing
+		assert!(replay.gap_location(4).is_none());
+	}
+
+	#[test]
+	fn a_limit_stops_the_replay_with_no_zone_left_open() {
+		let capture = capture(FIXTURE, "rtracy_v3_limit.utracy");
+		let mut replay = capture.replay(0, 1).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(marks(&out), 1);
+		assert!(!replay.clean_end);
+		assert_balanced(&out);
+	}
+
+	#[test]
+	fn a_file_cut_mid_chunk_keeps_every_whole_chunk_before_it() {
+		let whole: Vec<Out> = capture(FIXTURE, "rtracy_v3_whole.utracy")
+			.replay(0, u64::MAX)
+			.unwrap()
+			.collect();
+
+		let cut = capture(&FIXTURE[..FIXTURE.len() - 4], "rtracy_v3_cut.utracy");
+		let mut replay = cut.replay(0, u64::MAX).unwrap();
+		let truncated: Vec<Out> = replay.by_ref().collect();
+		assert!(!replay.clean_end, "a cut file has no EndOfCapture");
+		assert_eq!(replay.problem(), None, "a short tail is not a bad chunk");
+		assert!(
+			whole.starts_with(&truncated),
+			"not a prefix of the whole run"
+		);
+		// the last chunk held the cut end and the recolor in front of it
+		assert_eq!(whole.len() - truncated.len(), 2);
+	}
+
+	#[test]
+	fn a_corrupt_chunk_stops_the_replay_and_says_so() {
+		let mut bytes = FIXTURE.to_vec();
+		let at = bytes.len() - 4;
+		bytes[at] ^= 0xFF;
+		let capture = capture(&bytes, "rtracy_v3_corrupt.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		replay.by_ref().for_each(drop);
+		assert!(!replay.clean_end);
+		assert!(
+			replay
+				.problem()
+				.is_some_and(|problem| problem.contains("decompress")),
+			"{:?}",
+			replay.problem()
+		);
+	}
+}

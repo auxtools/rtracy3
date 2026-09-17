@@ -1,7 +1,7 @@
 [package]
 name = "rtracy"
 version = "0.1.6"
-edition = "2021"
+edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -12,3 +12,4 @@ num-traits = "0.2.19"
 num-derive = "0.4.2"
 clap = { version = "4.6.1", features = ["derive"] }
 zeekstd = "0.6.2"
+zstd = "0.14.0"

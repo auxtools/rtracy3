@@ -1,17 +1,24 @@
 mod reader;
 mod server;
 mod structs;
+mod v3;
 
-use crate::{
-	server::handle_client,
-	structs::{SourceLocation, UTracyHeader, UTracySourceLocation, UtracyFormat, BINCODE_CONFIG},
-};
-use clap::Parser;
 use std::{
 	collections::HashMap,
-	io::{prelude::*, SeekFrom},
+	io::{SeekFrom, prelude::*},
 	net::{SocketAddr, TcpListener},
+	path::PathBuf,
 	str, thread,
+};
+
+use clap::Parser;
+
+use crate::{
+	server::{handle_client, handle_client_v3},
+	structs::{
+		BINCODE_CONFIG, SourceLocation, UTracyHeader, UTracyMagic, UTracySourceLocation,
+		UtracyFormat,
+	},
 };
 
 const FILE_SIGNATURE: u64 = 0x6D64796361727475;
@@ -33,7 +40,7 @@ struct CliArgs {
 	#[arg(short, long, default_value_t = u32::MAX)]
 	limit: u32,
 
-	/// Utracy file format
+	/// Utracy file format. Ignored for version 3, which compresses itself
 	#[arg(short, long, value_enum, default_value_t = UtracyFormat::Auto)]
 	format: UtracyFormat,
 }
@@ -42,25 +49,95 @@ fn main() {
 	let args = CliArgs::parse();
 
 	let mut file_reader = reader::ReadWrapper::open(&args.file, args.format);
-
-	let header: UTracyHeader =
-		bincode::decode_from_reader(&mut file_reader, BINCODE_CONFIG).unwrap();
-
-	if header.signature != FILE_SIGNATURE {
+	let magic: UTracyMagic = bincode::decode_from_reader(&mut file_reader, BINCODE_CONFIG).unwrap();
+	if magic.signature != FILE_SIGNATURE {
 		println!(
 			"Wrong utracy file signature, expected \"{FILE_SIGNATURE}\" got \"{}\"",
-			header.signature
+			magic.signature
 		);
 		return;
 	}
 
-	if header.version != 2 {
-		println!(
-			"Wrong utracy file version, expected 2 got {}",
-			header.version
-		);
-		return;
+	match magic.version {
+		2 => {
+			file_reader.rewind().unwrap();
+			serve_v2(&args, file_reader);
+		}
+		v3::VERSION => {
+			drop(file_reader);
+			serve_v3(&args);
+		}
+		other => println!("Wrong utracy file version, expected 2 or 3, got {other}"),
 	}
+}
+
+fn listen(port: u16, mut connected: impl FnMut(std::net::TcpStream)) {
+	let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).unwrap();
+	println!("Server listening on port {port}");
+	for stream in listener.incoming() {
+		match stream {
+			Ok(stream) => {
+				println!("New connection: {}", stream.peer_addr().unwrap());
+				connected(stream);
+			}
+			Err(e) => println!("Network error: {e}"),
+		}
+	}
+}
+
+/// Version 3 is `crates/byond_tracy`'s format: chunked, with the proc table in
+/// the body rather than a fixed block after the header.
+fn serve_v3(args: &CliArgs) {
+	let (capture, problem) = match v3::Capture::open(PathBuf::from(&args.file)) {
+		Ok(opened) => opened,
+		Err(msg) => {
+			println!("{msg}");
+			return;
+		}
+	};
+	let header = &capture.header;
+	println!(
+		"Captured process: DreamDaemon {}.{} on {}, by byond_tracy {}{}",
+		header.byond_version,
+		header.byond_build,
+		if header.platform == 0 {
+			"Windows"
+		} else {
+			"Linux"
+		},
+		header.profiler_version,
+		if header.dmeow_linked {
+			" linked into dmeow"
+		} else {
+			""
+		}
+	);
+	println!("Found {} procs", capture.catalog.procs());
+	if let Some(problem) = problem {
+		println!("Capture is damaged before the first zone: {problem}");
+	}
+
+	let capture = &*Box::leak(Box::new(capture));
+	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
+	listen(args.port, |stream| {
+		let replay = match capture.replay(skip, limit) {
+			Ok(replay) => replay,
+			Err(err) => {
+				println!("Could not reopen the capture: {err}");
+				return;
+			}
+		};
+		thread::spawn(move || {
+			if let Err(msg) = handle_client_v3(stream, &capture.header, replay) {
+				println!("Client disconnected with error: {msg}");
+			}
+		});
+	});
+}
+
+fn serve_v2(args: &CliArgs, mut file_reader: reader::ReadWrapper<'static>) {
+	let header: UTracyHeader =
+		bincode::decode_from_reader(&mut file_reader, BINCODE_CONFIG).unwrap();
 
 	let location_count: u32 =
 		bincode::decode_from_reader(&mut file_reader, BINCODE_CONFIG).unwrap();
@@ -69,7 +146,7 @@ fn main() {
 		str::from_utf8(&header.program_name).unwrap()
 	);
 
-	println!("Found {} source locations", location_count);
+	println!("Found {location_count} source locations");
 	let mut locations = Vec::<SourceLocation>::with_capacity(location_count as usize);
 	let mut strings = HashMap::<u64, String>::new();
 	strings.insert(0, "".into());
@@ -118,39 +195,30 @@ fn main() {
 
 	let events_position = file_reader.stream_position().unwrap();
 
-	let header_ref = Box::leak(Box::new(header));
-	let locations_ref = Box::leak(Box::new(locations));
-	let strings_ref = Box::leak(Box::new(strings));
-	let file_name_ref = args.file.leak();
-	let skip_frames_ref = Box::leak(Box::new(args.skip));
-	let limit_frames_ref = Box::leak(Box::new(args.limit));
+	// shared, not `&mut`: every connection reads the same tables, and an `&mut`
+	// cannot be handed to more than one thread
+	let header_ref = &*Box::leak(Box::new(header));
+	let locations_ref = &*Box::leak(Box::new(locations));
+	let strings_ref = &*Box::leak(Box::new(strings));
+	let file_name_ref: &'static str = args.file.clone().leak();
+	let (skip_frames, limit_frames) = (args.skip, args.limit);
+	let format = args.format;
 
-	let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], args.port))).unwrap();
-	println!("Server listening on port {}", args.port);
-	for stream in listener.incoming() {
-		match stream {
-			Ok(stream) => {
-				println!("New connection: {}", stream.peer_addr().unwrap());
-				let mut file_reader = reader::ReadWrapper::open(&file_name_ref, args.format);
-				file_reader.seek(SeekFrom::Start(events_position)).unwrap();
-				thread::spawn(|| {
-					if let Err(msg) = handle_client(
-						stream,
-						header_ref,
-						locations_ref,
-						strings_ref,
-						file_reader,
-						*skip_frames_ref,
-						*limit_frames_ref,
-					) {
-						println!("Client disconnected with error: {}", msg)
-					}
-				});
+	listen(args.port, |stream| {
+		let mut file_reader = reader::ReadWrapper::open(file_name_ref, format);
+		file_reader.seek(SeekFrom::Start(events_position)).unwrap();
+		thread::spawn(move || {
+			if let Err(msg) = handle_client(
+				stream,
+				header_ref,
+				locations_ref,
+				strings_ref,
+				file_reader,
+				skip_frames,
+				limit_frames,
+			) {
+				println!("Client disconnected with error: {msg}");
 			}
-			Err(e) => {
-				println!("Network error: {}", e);
-			}
-		}
-	}
-	drop(listener);
+		});
+	});
 }

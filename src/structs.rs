@@ -1,12 +1,12 @@
 use bincode::{
+	Decode, Encode,
 	config::{Configuration, Fixint, LittleEndian},
-	de::{read::Reader, Decoder},
-	enc::{write::Writer, Encoder},
+	de::{Decoder, read::Reader},
+	enc::{Encoder, write::Writer},
 	error::{
 		AllowedEnumVariants::{Allowed, Range},
 		DecodeError, EncodeError,
 	},
-	Decode, Encode,
 };
 use clap::ValueEnum;
 use num_derive::{FromPrimitive, ToPrimitive};
@@ -81,10 +81,20 @@ impl<Context> Decode<Context> for U32SizeString {
 	}
 }
 
+/// The two fields every version shares. Read first, then the file is rewound
+/// and the rest of it decoded by whichever version's reader takes over.
 #[derive(Decode, Debug)]
-pub struct UTracyHeader {
+pub struct UTracyMagic {
 	pub signature: u64,
 	pub version: u32,
+}
+
+#[derive(Decode, Debug)]
+pub struct UTracyHeader {
+	// already read as a UTracyMagic before this decodes, and kept so the rest
+	// of the layout lands at the right offsets
+	_signature: u64,
+	_version: u32,
 	_padding0: u32,
 	pub multiplier: f64,
 	pub init_begin: u64,
