@@ -219,15 +219,21 @@ impl Wire<'_> {
 	}
 
 	/// Everything is sent, so hang around while Tracy resolves the names it has
-	/// not asked about yet.
+	/// not asked about yet. It only asks once it has parsed the zones, so
+	/// cutting this short leaves every name in the trace reading `???`.
 	fn wait_out_queries(&mut self, lookup: &dyn Lookup) -> Result<(), String> {
 		self.flush_buffer()?;
-		println!("Sending done, wait 20 seconds to handle queries");
-		for _i in 0..2 {
+		const PATIENCE: Duration = Duration::from_secs(20);
+		let step = Duration::from_millis(10);
+		println!(
+			"Sending done, wait {} seconds to handle queries",
+			PATIENCE.as_secs()
+		);
+		for _ in 0..PATIENCE.div_duration_f64(step) as u32 {
 			if !self.drain_queries(lookup)? {
 				return Ok(());
 			}
-			sleep(Duration::from_millis(10));
+			sleep(step);
 		}
 		Ok(())
 	}
@@ -429,7 +435,10 @@ pub fn handle_client_v3(
 	header: &v3::Header,
 	mut replay: v3::Replay<'_>,
 ) -> Result<(), String> {
-	let (reader, writer) = handshake(&stream, v3::network_header(header))?;
+	let (reader, writer) = handshake(
+		&stream,
+		v3::network_header(header, replay.catalog().first_ts),
+	)?;
 
 	let mut buffer = Vec::new();
 	let mut wire = Wire {

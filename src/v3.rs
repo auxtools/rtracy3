@@ -115,6 +115,15 @@ impl Record {
 			Record::Gap { ts_end, .. } => Some(ts_end),
 		}
 	}
+
+	/// Where the record's own span begins. A gap is the only one whose start
+	/// and end differ.
+	fn start_ts(&self) -> Option<u64> {
+		match *self {
+			Record::Gap { ts_start, .. } => Some(ts_start),
+			ref other => other.ts(),
+		}
+	}
 }
 
 /// One message for Tracy. A [`Replay`] hands these out already expanded, so the
@@ -378,6 +387,12 @@ pub struct Catalog {
 	engine: [u64; ENGINE_NAMES.len() + 1],
 	pub events_chunk_at: u64,
 	pub skip_records: usize,
+	/// The first event's TSC. Tracy subtracts the welcome message's
+	/// `init_begin` from every timestamp it is sent, so anything earlier than
+	/// that lands at a negative time, ahead of the two base frames Tracy puts
+	/// at zero. Such a zone still arrives and is still counted, but the trace
+	/// reads as spanning no time and `tracy-csvexport` lists none of them.
+	pub first_ts: u64,
 }
 
 /// A string's "pointer" is its hash, so a collision between two different
@@ -410,8 +425,11 @@ impl Catalog {
 		let mut strings = HashMap::new();
 		strings.insert(0, String::new());
 		let (mut events_chunk_at, mut skip_records) = (stream.chunk_start, 0);
+		// a capture with nothing but a catalog has no event to pin this to
+		let mut first_ts = header.epoch_tsc;
 		while let Some(record) = stream.next() {
 			events_chunk_at = stream.chunk_start;
+			let starts_at = record.start_ts();
 			let Record::Catalog {
 				proc_id,
 				path,
@@ -420,6 +438,7 @@ impl Catalog {
 			} = record
 			else {
 				// this record belongs to the replay, so a client starts on it
+				first_ts = starts_at.unwrap_or(first_ts);
 				skip_records = stream.index_in_chunk - 1;
 				break;
 			};
@@ -446,6 +465,7 @@ impl Catalog {
 				engine,
 				events_chunk_at,
 				skip_records,
+				first_ts,
 			},
 			stream.problem,
 		))
@@ -696,14 +716,19 @@ fn fixed<const N: usize>(text: &str) -> [u8; N] {
 /// The welcome message Tracy expects. v3 does not carry most of these, so what
 /// is not in the file is either derived or left at zero, the same way the C
 /// profiler leaves its own placeholders.
-pub fn network_header(header: &Header) -> NetworkHeader {
-	let epoch_seconds = header.epoch_unix_ns / 1_000_000_000;
+pub fn network_header(header: &Header, first_ts: u64) -> NetworkHeader {
+	// Tracy makes `init_begin` the trace's zero and drops anything before it,
+	// so it has to be the first event rather than `epoch_tsc`, which the
+	// calibration can read after recording already started. Moving the zero
+	// moves the wall clock that sits on it by the same amount.
+	let drift_ns = (first_ts as i64 - header.epoch_tsc as i64) as f64 * header.ns_per_tsc;
+	let epoch_seconds = (header.epoch_unix_ns as i64 + drift_ns as i64) / 1_000_000_000;
+	let epoch_seconds = epoch_seconds.max(0) as u64;
 	NetworkHeader {
 		multiplier: header.ns_per_tsc,
-		// v3 has no separate init bounds, so both sit at the one TSC reading
-		// the file does pin to a wall clock
-		init_begin: header.epoch_tsc,
-		init_end: header.epoch_tsc,
+		// v3 has no separate init bounds, so both sit on the first event
+		init_begin: first_ts,
+		init_end: first_ts,
 		// Tracy wants this in counter ticks, the way the C profiler measured
 		// it, while v3 stores it already converted to nanoseconds
 		resolution: ((header.resolution_ns as f64 / header.ns_per_tsc) as u64).max(1),
@@ -820,6 +845,27 @@ mod tests {
 		// the catalog fills its own chunk, so a client starts on the next one
 		assert_eq!(capture.catalog.skip_records, 0);
 		assert!(capture.catalog.events_chunk_at > capture.header.header_len);
+	}
+
+	/// Tracy makes the welcome message's `init_begin` the trace's zero. A
+	/// capture whose calibration ran after recording started would put every
+	/// zone ahead of it, at a negative time, where the trace reads as spanning
+	/// no time and `tracy-csvexport` lists nothing.
+	#[test]
+	fn nothing_lands_before_the_trace_starts() {
+		let capture = capture(FIXTURE, "rtracy_v3_zero.utracy");
+		let zero = super::network_header(&capture.header, capture.catalog.first_ts).init_begin;
+		assert!(
+			zero < capture.header.epoch_tsc,
+			"the fixture's events run ahead of its epoch, which is the case worth guarding"
+		);
+		for item in capture.replay(0, u64::MAX).unwrap() {
+			let ts = match item {
+				Out::Begin { ts, .. } | Out::End { ts } | Out::FrameMark { ts } => ts,
+				Out::Color { .. } => continue,
+			};
+			assert!(ts >= zero, "{item:?} is before the trace starts at {zero}");
+		}
 	}
 
 	#[test]

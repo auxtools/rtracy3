@@ -26,8 +26,26 @@ The version field in the file picks the reader, so one binary handles both.
   stretch the recorder had to throw away shows up as its own grey zone saying
   how much went missing, and the ticks it lost still count toward `-s` and `-l`.
 
-Neither reader has been pointed at a real Tracy yet, and no v2 capture is on
-disk to check the v2 path against.
+The v3 reader has been checked against Tracy 0.14 itself: a capture from a live
+DreamDaemon replays with every zone named, and the per-proc call counts Tracy
+reports match what the DM source calls. **The v2 reader has not.** No v2 capture
+exists on this machine, so that path has never streamed an event since the
+`Wire`/`Lookup` refactor - it only compiles and reaches the listener. v2 also
+picked up the query-wait fix below, since both versions share `Wire`, so the
+earlier claim that the refactor left v2's behavior unchanged is no longer true:
+v2 now waits the 20 seconds it always said it would, instead of 20 ms.
+
+Checking a replay without a human looking at it, which is how the above was
+done:
+
+```bash
+rtracy capture.utracy -p 8086 &
+tracy-capture -o out.tracy -a 127.0.0.1 -p 8086 -f -s 10
+tracy-csvexport out.tracy     # every zone name, with its call count
+```
+
+`-s` matters: Tracy only asks for zone names once it has parsed the zones, so a
+client that hangs up immediately leaves every name reading `???`.
 
 # Usage
 Just run rtracy with .utracy file as arg and connect using capture or tracy
