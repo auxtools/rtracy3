@@ -57,10 +57,13 @@ Tracy falls back to its own "source not available".
 
 ## Messages
 
-The message log carries dmeow's build decisions, pinned to the tick they
-happened on: a proc it refused to compile, with the reason, and a proc it
-demoted after too many deopts. They are colored by severity. A capture recorded
-without dmeow, or with a dmeow built without the `tracy` feature, has none.
+The message log carries dmeow's decisions, pinned to the tick they happened on:
+a proc it refused to compile with the reason, a proc it demoted after too many
+deopts, a compiled proc handing its frame back and why, and a proc the auto-tier
+never tried. The last two would repeat forever, so dmeow says each one once per
+capture and caps the family - see `crates/byond_tracy/README.md` § Messages.
+They are colored by severity. A capture recorded without dmeow, or with a dmeow
+built without the `tracy` feature, has none.
 
 BYOND's own thread is `Main`. dmeow's compile workers each get their own Tracy
 thread, named the way dmeow names them (`dmeow-compile-0`), carrying one zone
