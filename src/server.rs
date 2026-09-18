@@ -82,6 +82,17 @@ impl Wire<'_> {
 		}
 	}
 
+	/// Tracy resets its running timestamp when it switches threads
+	/// (`Worker::ProcessThreadContext` in tracy 0.14), so the next zone's delta
+	/// has to be against zero rather than against the last thread's event.
+	fn send_thread(&mut self, thread_id: u32) -> Result<(), String> {
+		self.timestamp = 0;
+		self.send_message(NetworkThreadContext {
+			query_type: QueryResponseType::ThreadContext,
+			thread_id,
+		})
+	}
+
 	fn send_message<W: Encode>(&mut self, message: W) -> Result<(), String> {
 		if self.encoder.0.len() > 250 * 1024 {
 			self.flush_buffer()?
@@ -147,11 +158,11 @@ impl Wire<'_> {
 					})?;
 				}
 				ServerQueryType::ServerQueryThreadString => {
-					let main: String = "Main".into();
+					let name = replay.thread_name(request.pointer as u32).to_owned();
 					self.send_message(NetworkMessageString {
 						query_type: QueryResponseType::ThreadName,
 						pointer: request.pointer,
-						string: U16SizeString(&main),
+						string: U16SizeString(&name),
 					})?;
 				}
 				ServerQueryType::ServerQuerySourceLocation => {
@@ -265,12 +276,10 @@ pub fn handle_client(
 	wire.socket
 		.set_nonblocking(true)
 		.map_err(|e| format!("{e}"))?;
-	// records carry no thread id, because only BYOND's game thread produces
-	// events. Tracy still has to be told which thread it is looking at, once.
-	wire.send_message(NetworkThreadContext {
-		query_type: QueryResponseType::ThreadContext,
-		thread_id: 1,
-	})?;
+	// Tracy has to be told whose zones it is looking at before the first one.
+	// The replay only sends a switch when the thread changes, so it counts on
+	// starting here, on BYOND's own thread.
+	wire.send_thread(v3::GAME_THREAD)?;
 
 	let mut sent: u64 = 0;
 	while let Some(out) = replay.next() {
@@ -288,6 +297,7 @@ pub fn handle_client(
 				timestamp: ts,
 				name: 0,
 			})?,
+			v3::Out::Thread { id } => wire.send_thread(id)?,
 		}
 		sent += 1;
 		if sent.is_multiple_of(10000) {

@@ -18,12 +18,16 @@ the proc table in the body. `profiling/utracy_v3.md` is its spec, and `src/v3.rs
 reads it. Anything else is rejected at the header with the version it found.
 
 Zone colors say how the proc ran - interpreted, resumed after a sleep, dmeow's
-compiled code, or BYOND's own work - and a zone recolors as it closes if a
-runtime error unwound through it, a compiled body handed its frame back, or the
-capture stopped while it was still running (grey, so it does not read as a proc
-that returned right at the stop). A stretch the recorder had to throw away shows
-up as its own grey zone saying how much went missing, and the ticks it lost
-still count toward `-s` and `-l`.
+compiled code, BYOND's own work, or dmeow building the proc rather than running
+it - and a zone recolors as it closes if a runtime error unwound through it, a
+compiled body handed its frame back, or the capture stopped while it was still
+running (grey, so it does not read as a proc that returned right at the stop). A
+stretch the recorder had to throw away shows up as its own grey zone saying how
+much went missing, and the ticks it lost still count toward `-s` and `-l`.
+
+BYOND's own thread is `Main`. dmeow's compile workers each get their own Tracy
+thread, named the way dmeow names them (`dmeow-compile-0`), carrying one zone
+per proc built with `emit`, `optimize` and `codegen` nested inside it.
 
 The v2 reader, for the C byond-tracy's format, was removed on 2026-09-17. It had
 never streamed an event since the `Wire`/`Lookup` refactor - no v2 capture exists
@@ -33,6 +37,13 @@ here to test it with. `git log` on this crate has it if it is ever wanted again;
 The v3 reader has been checked against Tracy 0.14 itself: a capture from a live
 DreamDaemon replays with every zone named, and the per-proc call counts Tracy
 reports match what the DM source calls.
+
+The per-thread split was checked the same way, replaying
+`tests/fixtures/capture.utracy`: `tracy-csvexport -u` has a `thread` column, and
+the compile zones come back on a different thread from `server_tick`, with the
+durations the fixture wrote. It prints Tracy's own numeric thread index rather
+than the name, so the name itself is covered by `thread_name` in `src/v3.rs`'s
+tests and by looking at the GUI.
 
 Checking a replay without a human looking at it, which is how the above was
 done:

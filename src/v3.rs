@@ -27,12 +27,20 @@ const TAG_ZONE_END: u8 = 3;
 const TAG_FRAME_MARK: u8 = 4;
 const TAG_GAP: u8 = 5;
 const TAG_END_OF_CAPTURE: u8 = 6;
+const TAG_THREAD_CONTEXT: u8 = 7;
+const TAG_THREAD_NAME: u8 = 8;
 
 const REASON_RUNTIME_ERROR: u8 = 1;
 const REASON_DEOPTED: u8 = 3;
 const REASON_CUT: u8 = 4;
 const KIND_ENGINE: u8 = 3;
+const KIND_COMPILE: u8 = 4;
 const NO_LINE: u32 = u32::MAX;
+
+/// BYOND's own thread, which the file belongs to until a ThreadContext record
+/// says otherwise.
+pub const GAME_THREAD: u32 = 1;
+const GAME_THREAD_NAME: &str = "Main";
 
 /// Tag bits on a location id, so proc zones, engine zones and gap zones share
 /// one number space without a table big enough to hold all three.
@@ -40,6 +48,7 @@ const TAG_BITS: u32 = 3;
 const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
 const TAG_ENGINE: u64 = 3;
 const TAG_GAP_ZONE: u64 = 4;
+const TAG_COMPILE: u64 = 5;
 
 const COLOR_INTERPRETED: [u8; 3] = [0xAF, 0x44, 0x44];
 const COLOR_RESUMED: [u8; 3] = [0x44, 0x44, 0xAF];
@@ -55,8 +64,17 @@ const COLOR_ERROR: [u8; 3] = [0xFF, 0x22, 0x22];
 /// so its right-hand edge is the stop, not a return. Every clean capture ends
 /// with a few of these, and uncolored they would read as procs that finished.
 const COLOR_CUT: [u8; 3] = [0x70, 0x70, 0x70];
+/// dmeow building a proc rather than running one.
+const COLOR_COMPILE: [u8; 3] = [0x88, 0x44, 0xAF];
 
-const ENGINE_NAMES: [&str; 3] = ["server_tick", "send_maps", "dmeow compile"];
+const ENGINE_NAMES: [&str; 6] = [
+	"server_tick",
+	"send_maps",
+	"dmeow compile",
+	"dmeow emit",
+	"dmeow optimize",
+	"dmeow codegen",
+];
 /// Stands in for an engine zone from a writer newer than this reader.
 const ENGINE_UNKNOWN: &str = "engine";
 
@@ -102,12 +120,21 @@ pub enum Record {
 	EndOfCapture {
 		ts: u64,
 	},
+	ThreadContext {
+		thread_id: u32,
+	},
+	ThreadName {
+		thread_id: u32,
+		name: String,
+	},
 }
 
 impl Record {
 	fn ts(&self) -> Option<u64> {
 		match *self {
-			Record::Catalog { .. } => None,
+			Record::Catalog { .. } | Record::ThreadContext { .. } | Record::ThreadName { .. } => {
+				None
+			}
 			Record::Begin { ts, .. }
 			| Record::End { ts, .. }
 			| Record::FrameMark { ts }
@@ -143,6 +170,11 @@ pub enum Out {
 	},
 	FrameMark {
 		ts: u64,
+	},
+	/// The zones after this belong to thread `id`. Frame marks do not: Tracy
+	/// reads their timestamp whole rather than against a thread's last one.
+	Thread {
+		id: u32,
 	},
 }
 
@@ -213,6 +245,13 @@ impl<'a> Cursor<'a> {
 				let _stop_reason = self.u8()?;
 				Record::EndOfCapture { ts }
 			}
+			TAG_THREAD_CONTEXT => Record::ThreadContext {
+				thread_id: self.u32()?,
+			},
+			TAG_THREAD_NAME => Record::ThreadName {
+				thread_id: self.u32()?,
+				name: self.string()?,
+			},
 			// records carry no length, so there is no way to find the next one
 			_ => return None,
 		})
@@ -438,8 +477,15 @@ impl Catalog {
 			} = record
 			else {
 				// this record belongs to the replay, so a client starts on it
-				first_ts = starts_at.unwrap_or(first_ts);
 				skip_records = stream.index_in_chunk - 1;
+				// A thread record carries no time of its own, so read on until
+				// one does rather than falling back to the epoch, which the
+				// calibration can take after recording already started. The
+				// resume point is already saved, and `replay` opens its own
+				// stream, so running this one further costs nothing.
+				first_ts = starts_at
+					.or_else(|| stream.find_map(|next| next.start_ts()))
+					.unwrap_or(first_ts);
 				break;
 			};
 			procs.insert(proc_id, Proc {
@@ -493,6 +539,7 @@ impl Catalog {
 				let color = match tag {
 					0 => COLOR_INTERPRETED,
 					1 => COLOR_RESUMED,
+					TAG_COMPILE => COLOR_COMPILE,
 					_ => COLOR_JIT,
 				};
 				let proc = self
@@ -522,10 +569,13 @@ impl Catalog {
 }
 
 fn location_id(loc_id: u32, kind: u8) -> u64 {
-	let tag = if kind >= KIND_ENGINE {
-		TAG_ENGINE
-	} else {
-		u64::from(kind)
+	// A kind this reader does not know is read as engine, where the unknown
+	// name stands in for it. A proc kind's loc_id would be looked up in the
+	// proc table with nothing there, and read as `???`.
+	let tag = match kind {
+		KIND_COMPILE => TAG_COMPILE,
+		_ if kind >= KIND_ENGINE => TAG_ENGINE,
+		_ => u64::from(kind),
 	};
 	(u64::from(loc_id) << TAG_BITS) | tag
 }
@@ -538,7 +588,14 @@ pub struct Replay<'l> {
 	stream: ChunkStream,
 	catalog: &'l Catalog,
 	pending: VecDeque<Out>,
-	open: u32,
+	/// Zones open per thread. Each thread has its own stack in Tracy, so a
+	/// single counter would let one thread's end close another's zone.
+	open: HashMap<u32, u32>,
+	/// Whose records the file is on, and whose Tracy has been told about. The
+	/// two differ while records ahead of the skip point are being walked.
+	thread: u32,
+	sent_thread: u32,
+	thread_names: HashMap<u32, String>,
 	last_ts: u64,
 	skip: u64,
 	last_frame: u64,
@@ -556,7 +613,10 @@ impl<'l> Replay<'l> {
 			stream,
 			catalog,
 			pending: VecDeque::new(),
-			open: 0,
+			open: HashMap::new(),
+			thread: GAME_THREAD,
+			sent_thread: GAME_THREAD,
+			thread_names: HashMap::new(),
 			last_ts: 0,
 			skip,
 			last_frame: skip.saturating_add(limit),
@@ -598,22 +658,74 @@ impl<'l> Replay<'l> {
 			.or_else(|| self.catalog.source_location(pointer))
 	}
 
+	/// Tracy asks by thread id, after the context message that named it, so the
+	/// record is always walked by then. BYOND's own thread has no record.
+	pub fn thread_name(&self, thread_id: u32) -> &str {
+		match self.thread_names.get(&thread_id) {
+			Some(name) => name,
+			None if thread_id == GAME_THREAD => GAME_THREAD_NAME,
+			None => "unnamed thread",
+		}
+	}
+
+	/// Tracy keys a zone to whichever thread it last heard about, so every
+	/// begin, end and recolor has to be preceded by the thread it belongs to.
+	fn on_thread(&mut self) {
+		if self.sent_thread == self.thread {
+			return;
+		}
+		self.sent_thread = self.thread;
+		self.pending.push_back(Out::Thread { id: self.thread });
+	}
+
 	fn begin(&mut self, ts: u64, location: u64) {
-		self.open += 1;
+		self.on_thread();
+		*self.open.entry(self.thread).or_default() += 1;
 		self.pending.push_back(Out::Begin { ts, location });
 	}
 
-	fn end(&mut self, ts: u64) {
-		if self.open == 0 {
+	/// `recolor` applies to the zone this closes, so it goes out only when one
+	/// is actually open. An end whose begin is behind the skip point has none,
+	/// and a stray color would land on whatever Tracy does have open.
+	fn end(&mut self, ts: u64, recolor: Option<[u8; 3]>) {
+		let open = self.open.entry(self.thread).or_default();
+		if *open == 0 {
 			return;
 		}
-		self.open -= 1;
+		*open -= 1;
+		self.on_thread();
+		if let Some(rgb) = recolor {
+			self.pending.push_back(Out::Color { rgb });
+		}
 		self.pending.push_back(Out::End { ts });
 	}
 
+	fn open_here(&self) -> u32 {
+		self.open.get(&self.thread).copied().unwrap_or_default()
+	}
+
+	/// Only this thread's zones. A gap belongs to the thread whose events were
+	/// thrown away, and says nothing about any other.
 	fn close_all(&mut self, ts: u64) {
-		while self.open > 0 {
-			self.end(ts);
+		while self.open_here() > 0 {
+			self.end(ts, None);
+		}
+	}
+
+	/// Every thread, for the two endings that stop the whole replay. A zone
+	/// still open then did not return - the replay stopped inside it - so it
+	/// gets the same grey the writer's own cut ends get.
+	fn close_every_thread(&mut self, ts: u64) {
+		let threads: Vec<(u32, u32)> = self
+			.open
+			.iter()
+			.map(|(thread, open)| (*thread, *open))
+			.collect();
+		for (thread, open) in threads {
+			self.thread = thread;
+			for _ in 0..open {
+				self.end(ts, Some(COLOR_CUT));
+			}
 		}
 	}
 
@@ -641,7 +753,7 @@ impl<'l> Replay<'l> {
 			self.gap_strings.insert(pointer, label);
 			self.gaps += 1;
 			self.begin(ts_start, id);
-			self.end(ts_end);
+			self.end(ts_end, None);
 		}
 		self.frame += frames_dropped;
 	}
@@ -676,19 +788,13 @@ impl Iterator for Replay<'_> {
 				}
 				Record::End { ts, reason } => {
 					if live {
-						match reason {
-							REASON_RUNTIME_ERROR => {
-								self.pending.push_back(Out::Color { rgb: COLOR_ERROR });
-							}
-							REASON_DEOPTED => {
-								self.pending.push_back(Out::Color { rgb: COLOR_DEOPTED });
-							}
-							REASON_CUT => {
-								self.pending.push_back(Out::Color { rgb: COLOR_CUT });
-							}
-							_ => {}
-						}
-						self.end(ts);
+						let recolor = match reason {
+							REASON_RUNTIME_ERROR => Some(COLOR_ERROR),
+							REASON_DEOPTED => Some(COLOR_DEOPTED),
+							REASON_CUT => Some(COLOR_CUT),
+							_ => None,
+						};
+						self.end(ts, recolor);
 					}
 				}
 				Record::FrameMark { ts } => {
@@ -704,14 +810,18 @@ impl Iterator for Replay<'_> {
 					frames_dropped,
 				} => self.gap(ts_start, ts_end, dropped, frames_dropped, live),
 				Record::EndOfCapture { ts } => {
-					self.close_all(ts);
+					self.close_every_thread(ts);
 					self.clean_end = true;
 					self.done = true;
+				}
+				Record::ThreadContext { thread_id } => self.thread = thread_id,
+				Record::ThreadName { thread_id, name } => {
+					self.thread_names.insert(thread_id, name);
 				}
 			}
 			if !self.done && self.frame > self.last_frame {
 				let ts = self.last_ts;
-				self.close_all(ts);
+				self.close_every_thread(ts);
 				self.done = true;
 			}
 		}
@@ -816,7 +926,12 @@ impl Capture {
 mod tests {
 	use std::{fs, path::PathBuf};
 
-	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, Out};
+	use std::collections::HashMap;
+
+	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, GAME_THREAD, Out};
+
+	/// Matches `crates/byond_tracy/src/fixture.rs`.
+	const WORKER: u32 = 2;
 
 	/// Built by `crates/byond_tracy/src/fixture.rs`: three chunks, one gap that
 	/// swallowed three ticks, and a zone the stop cut.
@@ -836,17 +951,30 @@ mod tests {
 			.count()
 	}
 
+	/// Per thread, because Tracy keeps a zone stack per thread. Balanced
+	/// overall says nothing: an end sent while the wrong thread is current
+	/// closes that thread's zone and leaves this one's open, and the two
+	/// mistakes cancel in a single counter.
 	fn assert_balanced(out: &[Out]) {
-		let mut open = 0i32;
+		let mut thread = GAME_THREAD;
+		let mut open: HashMap<u32, i32> = HashMap::new();
 		for item in out {
-			match item {
-				Out::Begin { .. } => open += 1,
-				Out::End { .. } => open -= 1,
-				_ => {}
-			}
-			assert!(open >= 0, "an end with no begin");
+			let step = match item {
+				Out::Thread { id } => {
+					thread = *id;
+					continue;
+				}
+				Out::Begin { .. } => 1,
+				Out::End { .. } => -1,
+				_ => continue,
+			};
+			let here = open.entry(thread).or_default();
+			*here += step;
+			assert!(*here >= 0, "an end with no begin on thread {thread}");
 		}
-		assert_eq!(open, 0, "a zone was left open");
+		for (thread, left) in open {
+			assert_eq!(left, 0, "a zone was left open on thread {thread}");
+		}
 	}
 
 	#[test]
@@ -875,7 +1003,7 @@ mod tests {
 		for item in capture.replay(0, u64::MAX).unwrap() {
 			let ts = match item {
 				Out::Begin { ts, .. } | Out::End { ts } | Out::FrameMark { ts } => ts,
-				Out::Color { .. } => continue,
+				Out::Color { .. } | Out::Thread { .. } => continue,
 			};
 			assert!(ts >= zero, "{item:?} is before the trace starts at {zero}");
 		}
@@ -926,9 +1054,68 @@ mod tests {
 				_ => None,
 			})
 			.collect();
-		// the last one is the zone byond_tracy_stop cut, which has to stop
-		// looking like a proc that returned at stop time
-		assert_eq!(colors, vec![COLOR_DEOPTED, COLOR_ERROR, COLOR_CUT]);
+		// the last two are cut zones, which have to stop looking like procs
+		// that returned at stop time: one the writer cut on the game thread,
+		// and the worker's build, which only the end of the capture closes
+		assert_eq!(colors, vec![
+			COLOR_DEOPTED,
+			COLOR_ERROR,
+			COLOR_CUT,
+			COLOR_CUT
+		]);
+	}
+
+	/// Every zone in the replay, as the thread it was sent under and the name
+	/// Tracy would show for it.
+	fn zones_by_thread(replay: &super::Replay<'_>, out: &[Out]) -> Vec<(u32, String)> {
+		let mut thread = GAME_THREAD;
+		let mut zones = Vec::new();
+		for item in out {
+			match item {
+				Out::Thread { id } => thread = *id,
+				Out::Begin { location, .. } => {
+					let at = replay
+						.source_location(*location)
+						.expect("no source location");
+					zones.push((thread, replay.string(at.function).unwrap_or_default()));
+				}
+				_ => {}
+			}
+		}
+		zones
+	}
+
+	/// A compile zone is named from the proc catalog but is not a proc call, so
+	/// a reader that folds its kind in with the engine zones looks its proc id
+	/// up in the engine table and shows the wrong name or none.
+	#[test]
+	fn a_workers_builds_replay_under_its_own_thread() {
+		let capture = capture(FIXTURE, "rtracy_v3_threads.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_balanced(&out);
+		assert_eq!(replay.thread_name(WORKER), "dmeow-compile-0");
+		assert_eq!(replay.thread_name(GAME_THREAD), "Main");
+
+		let zones = zones_by_thread(&replay, &out);
+		let named = |want: u32| -> Vec<&str> {
+			zones
+				.iter()
+				.filter(|(thread, _)| *thread == want)
+				.map(|(_, name)| name.as_str())
+				.collect()
+		};
+		assert_eq!(named(WORKER), [
+			"/datum/controller/proc/fire",
+			"dmeow emit",
+			"dmeow optimize",
+			"dmeow codegen",
+			// the stop landed inside this one
+			"/datum/gas_mixture/proc/react",
+		]);
+		let game = named(GAME_THREAD);
+		assert!(game.contains(&"server_tick"), "{game:?}");
+		assert!(!game.contains(&"dmeow emit"), "{game:?}");
 	}
 
 	#[test]
@@ -993,8 +1180,10 @@ mod tests {
 			whole.starts_with(&truncated),
 			"not a prefix of the whole run"
 		);
-		// the last chunk held the cut end and the recolor in front of it
-		assert_eq!(whole.len() - truncated.len(), 2);
+		// the last chunk held the cut end and the recolor in front of it, plus
+		// the three the end of the capture spends closing the worker's build:
+		// a switch to its thread, a recolor and the end itself
+		assert_eq!(whole.len() - truncated.len(), 5);
 	}
 
 	#[test]
