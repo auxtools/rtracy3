@@ -31,6 +31,37 @@ running (grey, so it does not read as a proc that returned right at the stop). A
 stretch the recorder had to throw away shows up as its own grey zone saying how
 much went missing, and the ticks it lost still count toward `-s` and `-l`.
 
+A zone's name says the same thing in words, so nothing depends on remembering
+what a color means. A proc's name gains ` [resumed]`, ` [jit]` or ` [building]`
+for the kinds that are not a plain interpreted call, and gains a second label as
+it closes if it did not simply return: ` [error]`, ` [restart]`, ` [deopt]` or
+` [cut]`. An interpreted call that returned keeps its bare path.
+
+That also fixes the Statistics window. rtracy already gives each (proc, kind)
+pair its own source location, so Tracy already counted a proc's interpreted and
+JIT calls in separate rows - it just showed the same name on both, which made
+the split useless. Now the rows say which is which.
+
+## Seeing the DM source
+
+`--source-root <dir>` (or `-r`) points rtracy at a checkout. Clicking a zone in
+Tracy then opens the `.dm` file with the recorded line highlighted. Without it
+every source request is answered "not available", which is what rtracy did
+before.
+
+The paths in a capture are whatever auxtools reported when it was recorded, and
+nothing checks them against the checkout. Replay against a different commit and
+Tracy shows the wrong lines with nothing warning you. A file that does not
+exist, reaches outside the root, or runs to 256 KiB or more is refused, and
+Tracy falls back to its own "source not available".
+
+## Messages
+
+The message log carries dmeow's build decisions, pinned to the tick they
+happened on: a proc it refused to compile, with the reason, and a proc it
+demoted after too many deopts. They are colored by severity. A capture recorded
+without dmeow, or with a dmeow built without the `tracy` feature, has none.
+
 BYOND's own thread is `Main`. dmeow's compile workers each get their own Tracy
 thread, named the way dmeow names them (`dmeow-compile-0`), carrying one zone
 per proc built with `emit`, `optimize` and `codegen` nested inside it.
@@ -74,6 +105,7 @@ Optional arguments
 | -p port | Port on wich server will be run  |
 | -s skip | Skip desired amount of frames from snapshot begin |
 | -l limit | Limit desired amount of frames to be streamed |
+| -r dir | Checkout the capture's `.dm` paths are relative to |
 
 For example if you want to stream 30 minutes of data after 10 minutes from start (assuming you snapshot written at 10 frames per second) run ./rtracy you_file.utracy -s 6000 -l 18000
 

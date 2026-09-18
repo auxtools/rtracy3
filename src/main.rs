@@ -28,6 +28,11 @@ struct CliArgs {
 	/// Limit amount of frames to be streamed
 	#[arg(short, long, default_value_t = u32::MAX)]
 	limit: u32,
+
+	/// Checkout the capture's `.dm` paths are relative to, so clicking a zone
+	/// in Tracy opens its source
+	#[arg(short = 'r', long)]
+	source_root: Option<PathBuf>,
 }
 
 fn main() {
@@ -63,6 +68,10 @@ fn main() {
 	}
 
 	let capture = &*Box::leak(Box::new(capture));
+	// leaked alongside the capture, since each client gets its own thread
+	let source_root = args
+		.source_root
+		.map(|root| &*Box::leak(root.into_boxed_path()));
 	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
 	listen(args.port, |stream| {
 		let replay = match capture.replay(skip, limit) {
@@ -73,7 +82,7 @@ fn main() {
 			}
 		};
 		thread::spawn(move || {
-			if let Err(msg) = handle_client(stream, &capture.header, replay) {
+			if let Err(msg) = handle_client(stream, &capture.header, replay, source_root) {
 				println!("Client disconnected with error: {msg}");
 			}
 		});

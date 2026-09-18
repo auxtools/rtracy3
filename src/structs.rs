@@ -16,6 +16,12 @@ pub const BINCODE_CONFIG: Configuration<LittleEndian, Fixint> = bincode::config:
 pub const PROTOCOL_VERSION: u32 = 82;
 pub const PROTOCOL_OFFSET_16BIT: i64 = 1 << 16;
 pub const PROTOCOL_OFFSET_32BIT: i64 = (1 << 16) + (1 << 32);
+/// What Tracy adds back to the 16-bit length form, so that form starts where
+/// the 8-bit one runs out (`ProtocolOffset8Bit`, `TracyProtocol.hpp:158`).
+const PROTOCOL_OFFSET_8BIT: usize = 1 << 8;
+/// Tracy adds the offset back into a `uint16_t`, so anything longer wraps and
+/// is read as a short string instead.
+const MAX_SINGLE_STRING: usize = u16::MAX as usize;
 
 #[derive(Debug)]
 pub struct U16SizeString<'l>(pub &'l String);
@@ -26,6 +32,42 @@ impl Encode for U16SizeString<'_> {
 		encoder.writer().write(self.0.as_bytes())?;
 		Ok(())
 	}
+}
+
+/// A string sent inline, which the next message picks up: a zone rename takes
+/// it, and so does a message's text. Two forms, because Tracy reads the length
+/// as one byte or as two depending on the message type.
+#[derive(Debug)]
+pub struct SingleString<'l>(pub &'l str);
+
+impl Encode for SingleString<'_> {
+	fn encode<E: Encoder>(&self, encoder: &mut E) -> Result<(), EncodeError> {
+		let text = cut_to_boundary(self.0, MAX_SINGLE_STRING);
+		match u8::try_from(text.len()) {
+			Ok(len) => {
+				QueryResponseType::SingleStringData8.encode(encoder)?;
+				len.encode(encoder)?;
+			}
+			Err(_) => {
+				QueryResponseType::SingleStringData.encode(encoder)?;
+				((text.len() - PROTOCOL_OFFSET_8BIT) as u16).encode(encoder)?;
+			}
+		}
+		encoder.writer().write(text.as_bytes())
+	}
+}
+
+/// Cutting mid-character would hand Tracy bytes that are not UTF-8, so back up
+/// to where one starts.
+fn cut_to_boundary(text: &str, max: usize) -> &str {
+	if text.len() <= max {
+		return text;
+	}
+	let mut at = max;
+	while !text.is_char_boundary(at) {
+		at -= 1;
+	}
+	&text[..at]
 }
 
 #[derive(Encode, Copy, Clone, Debug)]
@@ -146,6 +188,19 @@ pub struct NetworkFrameMark {
 	pub name: u64,
 }
 
+/// A message log line. The color fields really are in this order, and
+/// `metadata` packs the severity into its high nibble beside a source of 0,
+/// meaning it came from the user rather than from Tracy itself.
+#[derive(Encode, Debug)]
+pub struct NetworkMessageColor {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+	pub color_b: u8,
+	pub color_g: u8,
+	pub color_r: u8,
+	pub metadata: u8,
+}
+
 #[derive(Encode, Debug)]
 pub struct NetworkThreadContext {
 	pub query_type: QueryResponseType,
@@ -156,6 +211,24 @@ pub struct NetworkThreadContext {
 pub struct NetworkSourceCode {
 	pub query_type: QueryResponseType,
 	pub id: u32,
+}
+
+/// A source file on its way back to Tracy: the id of the query it answers,
+/// then the bytes behind a 32-bit length, which is how `QueueType::SourceCode`
+/// is read.
+#[derive(Debug)]
+pub struct NetworkSourceCodeData<'l> {
+	pub id: u64,
+	pub source: &'l [u8],
+}
+
+impl Encode for NetworkSourceCodeData<'_> {
+	fn encode<E: Encoder>(&self, encoder: &mut E) -> Result<(), EncodeError> {
+		QueryResponseType::SourceCode.encode(encoder)?;
+		self.id.encode(encoder)?;
+		(self.source.len() as u32).encode(encoder)?;
+		encoder.writer().write(self.source)
+	}
 }
 
 #[derive(Encode, Debug)]

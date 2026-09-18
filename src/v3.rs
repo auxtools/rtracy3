@@ -29,8 +29,10 @@ const TAG_GAP: u8 = 5;
 const TAG_END_OF_CAPTURE: u8 = 6;
 const TAG_THREAD_CONTEXT: u8 = 7;
 const TAG_THREAD_NAME: u8 = 8;
+const TAG_MESSAGE: u8 = 9;
 
 const REASON_RUNTIME_ERROR: u8 = 1;
+const REASON_RESTARTED: u8 = 2;
 const REASON_DEOPTED: u8 = 3;
 const REASON_CUT: u8 = 4;
 const KIND_ENGINE: u8 = 3;
@@ -66,6 +68,51 @@ const COLOR_ERROR: [u8; 3] = [0xFF, 0x22, 0x22];
 const COLOR_CUT: [u8; 3] = [0x70, 0x70, 0x70];
 /// dmeow building a proc rather than running one.
 const COLOR_COMPILE: [u8; 3] = [0x88, 0x44, 0xAF];
+
+/// Appended to a proc's name so the timeline and the Statistics window say what
+/// a zone is without anyone having to remember what its color means. Kind 0 is
+/// a plain interpreted call and reads fine unlabelled; engine zones are already
+/// named for what they are.
+fn kind_suffix(tag: u64) -> Option<&'static str> {
+	Some(match tag {
+		1 => " [resumed]",
+		2 => " [jit]",
+		TAG_COMPILE => " [building]",
+		_ => return None,
+	})
+}
+
+/// Appended when a zone ended some way other than returning. Reason 2 gets a
+/// label but no recolor - a restart is not a failure, just worth spotting.
+fn reason_suffix(reason: u8) -> Option<&'static str> {
+	Some(match reason {
+		REASON_RUNTIME_ERROR => " [error]",
+		REASON_RESTARTED => " [restart]",
+		REASON_DEOPTED => " [deopt]",
+		REASON_CUT => " [cut]",
+		_ => return None,
+	})
+}
+
+fn recolor(reason: u8) -> Option<[u8; 3]> {
+	Some(match reason {
+		REASON_RUNTIME_ERROR => COLOR_ERROR,
+		REASON_DEOPTED => COLOR_DEOPTED,
+		REASON_CUT => COLOR_CUT,
+		_ => return None,
+	})
+}
+
+/// One per severity, trace through fatal, since the file carries no color of
+/// its own. Tracy's message log shows the text in whatever it is sent.
+const MESSAGE_COLORS: [[u8; 3]; 6] = [
+	[0x88, 0x88, 0x88],
+	[0x99, 0x99, 0x99],
+	[0xEE, 0xEE, 0xEE],
+	[0xFF, 0xBB, 0x33],
+	[0xFF, 0x44, 0x44],
+	[0xFF, 0x00, 0x00],
+];
 
 const ENGINE_NAMES: [&str; 6] = [
 	"server_tick",
@@ -127,6 +174,11 @@ pub enum Record {
 		thread_id: u32,
 		name: String,
 	},
+	Message {
+		ts: u64,
+		severity: u8,
+		text: String,
+	},
 }
 
 impl Record {
@@ -138,6 +190,7 @@ impl Record {
 			Record::Begin { ts, .. }
 			| Record::End { ts, .. }
 			| Record::FrameMark { ts }
+			| Record::Message { ts, .. }
 			| Record::EndOfCapture { ts } => Some(ts),
 			Record::Gap { ts_end, .. } => Some(ts_end),
 		}
@@ -168,8 +221,24 @@ pub enum Out {
 	Color {
 		rgb: [u8; 3],
 	},
+	/// Renames the zone the next [`Out::End`] closes, so its end reason shows
+	/// on the timeline rather than only in its color. The server resolves the
+	/// text with [`Replay::zone_label`].
+	Name {
+		location: u64,
+		reason: u8,
+	},
 	FrameMark {
 		ts: u64,
+	},
+	/// A log line for the message log, pinned to the current thread. Its
+	/// timestamp goes to Tracy whole rather than as a delta, so it leaves the
+	/// zones around it alone.
+	Message {
+		ts: u64,
+		pointer: u64,
+		rgb: [u8; 3],
+		severity: u8,
 	},
 	/// The zones after this belong to thread `id`. Frame marks do not: Tracy
 	/// reads their timestamp whole rather than against a thread's last one.
@@ -267,6 +336,11 @@ impl<'a> Cursor<'a> {
 			TAG_THREAD_NAME => Record::ThreadName {
 				thread_id: self.u32()?,
 				name: self.string()?,
+			},
+			TAG_MESSAGE => Record::Message {
+				ts: self.ts()?,
+				severity: self.u8()?,
+				text: self.string()?,
 			},
 			// records carry no length, so there is no way to find the next one
 			_ => return None,
@@ -614,9 +688,10 @@ pub struct Replay<'l> {
 	stream: ChunkStream,
 	catalog: &'l Catalog,
 	pending: VecDeque<Out>,
-	/// Zones open per thread. Each thread has its own stack in Tracy, so a
-	/// single counter would let one thread's end close another's zone.
-	open: HashMap<u32, u32>,
+	/// Zones open per thread, innermost last. Each thread has its own stack in
+	/// Tracy, so a single counter would let one thread's end close another's
+	/// zone. It holds location ids, which a closing rename needs for its text.
+	open: HashMap<u32, Vec<u64>>,
 	/// Whose records the file is on, and whose Tracy has been told about. The
 	/// two differ while records ahead of the skip point are being walked.
 	thread: u32,
@@ -626,7 +701,14 @@ pub struct Replay<'l> {
 	skip: u64,
 	last_frame: u64,
 	gap_locations: HashMap<u64, SourceLocation>,
-	gap_strings: HashMap<u64, String>,
+	/// This replay's own strings: gap labels and kind-suffixed proc names. The
+	/// catalog's are shared between connections and stay as they were read.
+	strings: HashMap<u64, String>,
+	/// Location id to the suffixed name pointer standing in for the catalog's.
+	/// Filled the first time a tagged location shows up, since a real proc
+	/// table runs to six figures and most procs never run as more than one
+	/// kind.
+	functions: HashMap<u64, u64>,
 	gaps: u64,
 	done: bool,
 	pub frame: u64,
@@ -647,7 +729,8 @@ impl<'l> Replay<'l> {
 			skip,
 			last_frame: skip.saturating_add(limit),
 			gap_locations: HashMap::new(),
-			gap_strings: HashMap::new(),
+			strings: HashMap::new(),
+			functions: HashMap::new(),
 			gaps: 0,
 			done: false,
 			frame: 0,
@@ -668,11 +751,12 @@ impl<'l> Replay<'l> {
 	}
 
 	fn gap_string(&self, pointer: u64) -> Option<&str> {
-		self.gap_strings.get(&pointer).map(String::as_str)
+		self.strings.get(&pointer).map(String::as_str)
 	}
 
-	/// What Tracy gets back when it asks about a string pointer. A gap's label
-	/// belongs to this replay; everything else comes from the shared catalog.
+	/// What Tracy gets back when it asks about a string pointer. Gap labels and
+	/// suffixed proc names belong to this replay; the rest come from the shared
+	/// catalog.
 	pub fn string(&self, pointer: u64) -> Option<String> {
 		self.gap_string(pointer)
 			.map(str::to_owned)
@@ -680,8 +764,54 @@ impl<'l> Replay<'l> {
 	}
 
 	pub fn source_location(&self, pointer: u64) -> Option<SourceLocation> {
-		self.gap_location(pointer)
-			.or_else(|| self.catalog.source_location(pointer))
+		if let Some(gap) = self.gap_location(pointer) {
+			return Some(gap);
+		}
+		let mut location = self.catalog.source_location(pointer)?;
+		if let Some(function) = self.functions.get(&pointer) {
+			location.function = *function;
+		}
+		Some(location)
+	}
+
+	/// The name a zone takes on as it closes: what it is already called, plus
+	/// what happened to it. `None` for a plain return, which keeps its name.
+	pub fn zone_label(&self, location: u64, reason: u8) -> Option<String> {
+		let suffix = reason_suffix(reason)?;
+		let at = self.source_location(location)?;
+		Some(self.string(at.function)? + suffix)
+	}
+
+	/// Gives a location its own suffixed name, once. An interpreted call and an
+	/// engine zone read fine as they are, and a gap zone already carries a
+	/// whole source location of its own that this would fight with.
+	fn label_kind(&mut self, location: u64) {
+		let Some(suffix) = kind_suffix(location & TAG_MASK) else {
+			return;
+		};
+		if self.functions.contains_key(&location) {
+			return;
+		}
+		let Some(base) = self
+			.catalog
+			.source_location(location)
+			.and_then(|at| self.catalog.strings.get(&at.function))
+			.cloned()
+		else {
+			return;
+		};
+		let pointer = self.intern(base + suffix);
+		self.functions.insert(location, pointer);
+	}
+
+	/// Puts a string in this replay's own table and hands back the pointer
+	/// Tracy will ask for it by.
+	fn intern(&mut self, text: String) -> u64 {
+		let pointer = free_slot(&text, |at| {
+			self.catalog.strings.contains_key(&at) || self.strings.contains_key(&at)
+		});
+		self.strings.insert(pointer, text);
+		pointer
 	}
 
 	/// Tracy asks by thread id, after the context message that named it, so the
@@ -705,29 +835,34 @@ impl<'l> Replay<'l> {
 	}
 
 	fn begin(&mut self, ts: u64, location: u64) {
+		self.label_kind(location);
 		self.on_thread();
-		*self.open.entry(self.thread).or_default() += 1;
+		self.open.entry(self.thread).or_default().push(location);
 		self.pending.push_back(Out::Begin { ts, location });
 	}
 
-	/// `recolor` applies to the zone this closes, so it goes out only when one
-	/// is actually open. An end whose begin is behind the skip point has none,
-	/// and a stray color would land on whatever Tracy does have open.
-	fn end(&mut self, ts: u64, recolor: Option<[u8; 3]>) {
-		let open = self.open.entry(self.thread).or_default();
-		if *open == 0 {
+	/// The recolor and the rename apply to the zone this closes, so they go out
+	/// only when one is actually open. An end whose begin is behind the skip
+	/// point has none, and a stray one would land on whatever Tracy does have
+	/// open.
+	fn end(&mut self, ts: u64, reason: Option<u8>) {
+		let Some(location) = self.open.entry(self.thread).or_default().pop() else {
 			return;
-		}
-		*open -= 1;
+		};
 		self.on_thread();
-		if let Some(rgb) = recolor {
-			self.pending.push_back(Out::Color { rgb });
+		if let Some(reason) = reason {
+			if let Some(rgb) = recolor(reason) {
+				self.pending.push_back(Out::Color { rgb });
+			}
+			if reason_suffix(reason).is_some() {
+				self.pending.push_back(Out::Name { location, reason });
+			}
 		}
 		self.pending.push_back(Out::End { ts });
 	}
 
-	fn open_here(&self) -> u32 {
-		self.open.get(&self.thread).copied().unwrap_or_default()
+	fn open_here(&self) -> usize {
+		self.open.get(&self.thread).map_or(0, Vec::len)
 	}
 
 	/// Only this thread's zones. A gap belongs to the thread whose events were
@@ -742,15 +877,15 @@ impl<'l> Replay<'l> {
 	/// still open then did not return - the replay stopped inside it - so it
 	/// gets the same grey the writer's own cut ends get.
 	fn close_every_thread(&mut self, ts: u64) {
-		let threads: Vec<(u32, u32)> = self
+		let threads: Vec<(u32, usize)> = self
 			.open
 			.iter()
-			.map(|(thread, open)| (*thread, *open))
+			.map(|(thread, open)| (*thread, open.len()))
 			.collect();
 		for (thread, open) in threads {
 			self.thread = thread;
 			for _ in 0..open {
-				self.end(ts, Some(COLOR_CUT));
+				self.end(ts, Some(REASON_CUT));
 			}
 		}
 	}
@@ -761,11 +896,9 @@ impl<'l> Replay<'l> {
 	fn gap(&mut self, ts_start: u64, ts_end: u64, dropped: u64, frames_dropped: u64, live: bool) {
 		if live {
 			self.close_all(ts_start);
-			let label =
-				format!("capture gap: {dropped} events and {frames_dropped} ticks thrown away");
-			let pointer = free_slot(&label, |at| {
-				self.catalog.strings.contains_key(&at) || self.gap_strings.contains_key(&at)
-			});
+			let pointer = self.intern(format!(
+				"capture gap: {dropped} events and {frames_dropped} ticks thrown away"
+			));
 			let id = (self.gaps << TAG_BITS) | TAG_GAP_ZONE;
 			self.gap_locations.insert(id, SourceLocation {
 				name: 0,
@@ -776,7 +909,6 @@ impl<'l> Replay<'l> {
 				color_g: COLOR_GAP[1],
 				color_b: COLOR_GAP[2],
 			});
-			self.gap_strings.insert(pointer, label);
 			self.gaps += 1;
 			self.begin(ts_start, id);
 			self.end(ts_end, None);
@@ -814,13 +946,7 @@ impl Iterator for Replay<'_> {
 				}
 				Record::End { ts, reason } => {
 					if live {
-						let recolor = match reason {
-							REASON_RUNTIME_ERROR => Some(COLOR_ERROR),
-							REASON_DEOPTED => Some(COLOR_DEOPTED),
-							REASON_CUT => Some(COLOR_CUT),
-							_ => None,
-						};
-						self.end(ts, recolor);
+						self.end(ts, Some(reason));
 					}
 				}
 				Record::FrameMark { ts } => {
@@ -839,6 +965,21 @@ impl Iterator for Replay<'_> {
 					self.close_every_thread(ts);
 					self.clean_end = true;
 					self.done = true;
+				}
+				Record::Message { ts, severity, text } => {
+					if live {
+						// Tracy asserts on a severity it does not know, and the
+						// file is written by whatever version recorded it
+						let severity = severity.min(MESSAGE_COLORS.len() as u8 - 1);
+						let pointer = self.intern(text);
+						self.on_thread();
+						self.pending.push_back(Out::Message {
+							ts,
+							pointer,
+							rgb: MESSAGE_COLORS[usize::from(severity)],
+							severity,
+						});
+					}
 				}
 				Record::ThreadContext { thread_id } => self.thread = thread_id,
 				Record::ThreadName { thread_id, name } => {
@@ -1028,8 +1169,11 @@ mod tests {
 		);
 		for item in capture.replay(0, u64::MAX).unwrap() {
 			let ts = match item {
-				Out::Begin { ts, .. } | Out::End { ts } | Out::FrameMark { ts } => ts,
-				Out::Color { .. } | Out::Thread { .. } => continue,
+				Out::Begin { ts, .. }
+				| Out::End { ts }
+				| Out::FrameMark { ts }
+				| Out::Message { ts, .. } => ts,
+				Out::Color { .. } | Out::Name { .. } | Out::Thread { .. } => continue,
 			};
 			assert!(ts >= zero, "{item:?} is before the trace starts at {zero}");
 		}
@@ -1070,12 +1214,13 @@ mod tests {
 	}
 
 	#[test]
-	fn an_abnormal_end_recolors_the_zone_it_closes() {
+	fn an_abnormal_end_recolors_and_renames_the_zone_it_closes() {
 		let capture = capture(FIXTURE, "rtracy_v3_colors.utracy");
-		let colors: Vec<[u8; 3]> = capture
-			.replay(0, u64::MAX)
-			.unwrap()
-			.filter_map(|item| match item {
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let colors: Vec<[u8; 3]> = out
+			.iter()
+			.filter_map(|item| match *item {
 				Out::Color { rgb } => Some(rgb),
 				_ => None,
 			})
@@ -1089,6 +1234,70 @@ mod tests {
 			COLOR_CUT,
 			COLOR_CUT
 		]);
+
+		// exactly the zones above: a normal return keeps the name it began
+		// with, so every label here is a zone that ended some other way
+		let names: Vec<String> = out
+			.iter()
+			.filter_map(|item| match *item {
+				Out::Name { location, reason } => {
+					Some(replay.zone_label(location, reason).unwrap())
+				}
+				_ => None,
+			})
+			.collect();
+		assert_eq!(names, [
+			"/datum/controller/proc/fire [jit] [deopt]",
+			"/datum/gas_mixture/proc/react [error]",
+			"/global_thing [cut]",
+			"/datum/gas_mixture/proc/react [building] [cut]",
+		]);
+
+		// both apply to whatever zone the end after them closes, so a rename
+		// that drifted away from its end would land on the wrong zone
+		for (at, item) in out.iter().enumerate() {
+			if matches!(item, Out::Name { .. }) {
+				assert!(matches!(out[at - 1], Out::Color { .. }), "{at}");
+				assert!(matches!(out[at + 1], Out::End { .. }), "{at}");
+			}
+		}
+	}
+
+	/// Tracy keys a Statistics row to the source location pointer, and rtracy
+	/// already packs the kind into that pointer - so a proc's interpreted and
+	/// JIT calls are already separate rows, both showing the same name. Naming
+	/// them is what makes the split readable.
+	#[test]
+	fn a_procs_kinds_get_their_own_names() {
+		let capture = capture(FIXTURE, "rtracy_v3_kinds.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let zones = zones_by_thread(&replay, &out);
+		let game: Vec<&str> = zones
+			.iter()
+			.filter(|(thread, _)| *thread == GAME_THREAD)
+			.map(|(_, name)| name.as_str())
+			.collect();
+		assert!(
+			game.contains(&"/datum/controller/proc/fire [jit]"),
+			"{game:?}"
+		);
+		assert!(
+			game.contains(&"/datum/controller/proc/fire [resumed]"),
+			"{game:?}"
+		);
+		// an ordinary interpreted call needs no label
+		assert!(game.contains(&"/datum/gas_mixture/proc/react"), "{game:?}");
+
+		let name = |kind: u8| {
+			let at = replay.source_location(super::location_id(9, kind)).unwrap();
+			(at.function, replay.string(at.function).unwrap())
+		};
+		let (jit, jit_name) = name(2);
+		let (resumed, resumed_name) = name(1);
+		assert_ne!(jit, resumed, "both kinds share one name pointer");
+		assert_eq!(jit_name, "/datum/controller/proc/fire [jit]");
+		assert_eq!(resumed_name, "/datum/controller/proc/fire [resumed]");
 	}
 
 	/// Every zone in the replay, as the thread it was sent under and the name
@@ -1132,16 +1341,68 @@ mod tests {
 				.collect()
 		};
 		assert_eq!(named(WORKER), [
-			"/datum/controller/proc/fire",
+			"/datum/controller/proc/fire [building]",
 			"dmeow emit",
 			"dmeow optimize",
 			"dmeow codegen",
 			// the stop landed inside this one
-			"/datum/gas_mixture/proc/react",
+			"/datum/gas_mixture/proc/react [building]",
 		]);
 		let game = named(GAME_THREAD);
 		assert!(game.contains(&"server_tick"), "{game:?}");
 		assert!(!game.contains(&"dmeow emit"), "{game:?}");
+	}
+
+	/// Every message in the replay, as the thread it was sent under.
+	fn messages(replay: &super::Replay<'_>, out: &[Out]) -> Vec<(u32, u64, String, [u8; 3])> {
+		let mut thread = GAME_THREAD;
+		let mut found = Vec::new();
+		for item in out {
+			match *item {
+				Out::Thread { id } => thread = id,
+				Out::Message {
+					ts, pointer, rgb, ..
+				} => found.push((thread, ts, replay.string(pointer).unwrap(), rgb)),
+				_ => {}
+			}
+		}
+		found
+	}
+
+	/// The fixture writes one on each thread. A message is pinned to whichever
+	/// thread Tracy last heard about, so one sent under the wrong one lands in
+	/// the log against a thread that never said it.
+	#[test]
+	fn a_message_lands_on_its_own_thread_with_its_severity_color() {
+		let capture = capture(FIXTURE, "rtracy_v3_messages.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(messages(&replay, &out), [
+			(
+				GAME_THREAD,
+				2_650,
+				"dmeow gave up on /global_thing".to_owned(),
+				super::MESSAGE_COLORS[4]
+			),
+			(
+				WORKER,
+				8_650,
+				"demoted /datum/controller/proc/fire after 3 deopts".to_owned(),
+				super::MESSAGE_COLORS[3]
+			),
+		]);
+	}
+
+	/// A message is gated on the skip point the same way a zone is, so a `-s`
+	/// past it drops it rather than landing it at a time Tracy is not showing.
+	#[test]
+	fn a_skip_past_a_message_drops_it() {
+		let capture = capture(FIXTURE, "rtracy_v3_message_skip.utracy");
+		let mut replay = capture.replay(4, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let left = messages(&replay, &out);
+		assert_eq!(left.len(), 1, "{left:?}");
+		assert_eq!(left[0].0, WORKER);
 	}
 
 	#[test]
@@ -1206,10 +1467,11 @@ mod tests {
 			whole.starts_with(&truncated),
 			"not a prefix of the whole run"
 		);
-		// the last chunk held the cut end and the recolor in front of it, plus
-		// the three the end of the capture spends closing the worker's build:
-		// a switch to its thread, a recolor and the end itself
-		assert_eq!(whole.len() - truncated.len(), 5);
+		// the last chunk held the cut end, with the recolor and the rename in
+		// front of it, plus the four the end of the capture spends closing the
+		// worker's build: a switch to its thread, a recolor, a rename and the
+		// end itself
+		assert_eq!(whole.len() - truncated.len(), 7);
 	}
 
 	/// The writer drains sorted by thread, so a run of a compile worker's

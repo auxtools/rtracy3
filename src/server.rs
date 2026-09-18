@@ -1,6 +1,8 @@
 use std::{
+	fs,
 	io::{BufReader, BufWriter, ErrorKind, Write},
 	net::{Shutdown, TcpStream},
+	path::{Component, Path, PathBuf},
 	thread::sleep,
 	time::Duration,
 };
@@ -10,15 +12,23 @@ use lz4::block::compress;
 
 use crate::{
 	structs::{
-		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader,
+		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader, NetworkMessageColor,
 		NetworkMessageSourceLocation, NetworkMessageString, NetworkQuery, NetworkSourceCode,
-		NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32,
-		NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16, NetworkZoneEnd32,
+		NetworkSourceCodeData, NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16,
+		NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16, NetworkZoneEnd32,
 		PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION, QueryResponseType,
-		ServerQueryType, U16SizeString, WriterBox,
+		ServerQueryType, SingleString, U16SizeString, WriterBox,
 	},
 	v3,
 };
+
+/// Tracy decompresses each frame it receives into a buffer this big, so a
+/// message that pushes one past it is dropped along with everything sharing
+/// the frame. Its own client refuses a source file at `TargetFrameSize - 16`.
+const MAX_SOURCE_BYTES: u64 = 262_144 - 16;
+/// A file name, in pieces of 12 bytes. Real ones are well under this; the cap
+/// only stops a nonsense length from making rtracy reserve a lot of memory.
+const MAX_TRANSFER: usize = 4 * 1024;
 
 /// The socket half of a client: buffering, compression, Tracy's delta
 /// timestamps, and the query loop.
@@ -28,6 +38,43 @@ struct Wire<'l> {
 	writer: BufWriter<&'l TcpStream>,
 	encoder: WriterBox<'l, Vec<u8>>,
 	timestamp: i64,
+	/// Where the `.dm` files live, when the capture is being replayed against
+	/// a checkout. Without it every source query is answered "not available".
+	source_root: Option<&'l Path>,
+	/// Tracy sends the file name it wants a few bytes at a time, ahead of the
+	/// query that asks for the file.
+	transfer: Vec<u8>,
+	transfer_wanted: usize,
+}
+
+/// Where a file name from Tracy lands under the source root, or `None` when it
+/// would reach outside it. The names come from the capture, so nothing here
+/// gets to decide they are trustworthy.
+fn under_root(root: &Path, name: &str) -> Option<PathBuf> {
+	let relative = Path::new(name);
+	// `Path::join` throws the root away when the right-hand side is absolute,
+	// so this has to refuse before joining rather than check the result
+	if relative.is_absolute() || relative.has_root() {
+		return None;
+	}
+	if relative
+		.components()
+		.any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+	{
+		return None;
+	}
+	Some(root.join(relative))
+}
+
+/// `None` when the file is missing, unreadable, outside the root, or too big
+/// to survive the trip.
+fn source_file(root: &Path, name: &str) -> Option<Vec<u8>> {
+	let path = under_root(root, name)?;
+	if fs::metadata(&path).ok()?.len() >= MAX_SOURCE_BYTES {
+		println!("{} is too big to send to Tracy", path.display());
+		return None;
+	}
+	fs::read(&path).ok()
 }
 
 impl Wire<'_> {
@@ -180,13 +227,40 @@ impl Wire<'_> {
 					self.send_message(QueryResponseType::AckSymbolCodeNotAvailable)?;
 				}
 				ServerQueryType::ServerQuerySourceCode => {
-					self.send_message(NetworkSourceCode {
-						query_type: QueryResponseType::AckSourceCodeNotAvailable,
-						id: request.pointer as u32,
-					})?;
+					let name = String::from_utf8_lossy(
+						self.transfer.split(|byte| *byte == 0).next().unwrap_or(&[]),
+					)
+					.into_owned();
+					match self.source_root.and_then(|root| source_file(root, &name)) {
+						Some(source) => {
+							// `send_message` only flushes a buffer that is
+							// already big, and then appends however much it
+							// was handed, so a file on top of a nearly full
+							// one would push the frame past what Tracy
+							// decompresses it into
+							self.flush_buffer()?;
+							self.send_message(NetworkSourceCodeData {
+								id: request.pointer,
+								source: &source,
+							})?;
+						}
+						None => self.send_message(NetworkSourceCode {
+							query_type: QueryResponseType::AckSourceCodeNotAvailable,
+							id: request.pointer as u32,
+						})?,
+					}
 				}
-				ServerQueryType::ServerQueryDataTransfer
-				| ServerQueryType::ServerQueryDataTransferPart => {
+				ServerQueryType::ServerQueryDataTransfer => {
+					self.transfer.clear();
+					self.transfer_wanted = (request.pointer as usize).min(MAX_TRANSFER);
+					self.send_message(QueryResponseType::AckServerQueryNoop)?;
+				}
+				ServerQueryType::ServerQueryDataTransferPart => {
+					self.transfer
+						.extend_from_slice(&request.pointer.to_le_bytes());
+					self.transfer
+						.extend_from_slice(&request.extra.to_le_bytes());
+					self.transfer.truncate(self.transfer_wanted);
 					self.send_message(QueryResponseType::AckServerQueryNoop)?;
 				}
 				_ => {
@@ -216,6 +290,50 @@ impl Wire<'_> {
 			sleep(step);
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{fs, path::Path};
+
+	use super::{MAX_SOURCE_BYTES, source_file, under_root};
+
+	/// The file names come out of the capture, and a capture is a file someone
+	/// hands you. None of these may resolve to something outside the root.
+	#[test]
+	fn a_name_that_reaches_outside_the_root_is_refused() {
+		let root = Path::new("C:/checkout");
+		assert_eq!(
+			under_root(root, "code/gas.dm"),
+			Some(root.join("code/gas.dm"))
+		);
+		for name in [
+			"../../secrets.txt",
+			"code/../../secrets.txt",
+			"/etc/passwd",
+			"C:\\Windows\\win.ini",
+		] {
+			assert_eq!(under_root(root, name), None, "{name} resolved");
+		}
+	}
+
+	/// A file over the limit poisons the whole compressed frame it rides in,
+	/// taking unrelated messages with it, so it has to be refused rather than
+	/// sent and hoped for.
+	#[test]
+	fn a_file_at_the_size_limit_is_refused() {
+		let root = std::env::temp_dir().join("rtracy_source_limit");
+		fs::create_dir_all(&root).unwrap();
+		let big = vec![b'x'; MAX_SOURCE_BYTES as usize];
+		fs::write(root.join("big.dm"), &big).unwrap();
+		fs::write(root.join("ok.dm"), &big[..big.len() - 1]).unwrap();
+		assert_eq!(source_file(&root, "big.dm"), None);
+		assert_eq!(
+			source_file(&root, "ok.dm").map(|it| it.len()),
+			Some(big.len() - 1)
+		);
+		assert_eq!(source_file(&root, "missing.dm"), None);
 	}
 }
 
@@ -259,6 +377,7 @@ pub fn handle_client(
 	stream: TcpStream,
 	header: &v3::Header,
 	mut replay: v3::Replay<'_>,
+	source_root: Option<&Path>,
 ) -> Result<(), String> {
 	let (reader, writer) = handshake(
 		&stream,
@@ -272,6 +391,9 @@ pub fn handle_client(
 		writer,
 		encoder: WriterBox(&mut buffer),
 		timestamp: 0,
+		source_root,
+		transfer: Vec::new(),
+		transfer_wanted: 0,
 	};
 	wire.socket
 		.set_nonblocking(true)
@@ -292,6 +414,33 @@ pub fn handle_client(
 				color_g: rgb[1],
 				color_b: rgb[2],
 			})?,
+			v3::Out::Name { location, reason } => {
+				// nothing to rename it to, so leave it under its own name
+				if let Some(label) = replay.zone_label(location, reason) {
+					wire.send_message(SingleString(&label))?;
+					wire.send_message(QueryResponseType::ZoneName)?;
+				}
+			}
+			v3::Out::Message {
+				ts,
+				pointer,
+				rgb,
+				severity,
+			} => {
+				let text = replay.string(pointer).unwrap_or_default();
+				wire.send_message(SingleString(&text))?;
+				// absolute, unlike a zone: Tracy reads a message's timestamp
+				// whole, so routing this through the delta bookkeeping would
+				// move every zone after it
+				wire.send_message(NetworkMessageColor {
+					query_type: QueryResponseType::MessageColor,
+					timestamp: ts as i64,
+					color_b: rgb[2],
+					color_g: rgb[1],
+					color_r: rgb[0],
+					metadata: severity << 4,
+				})?;
+			}
 			v3::Out::FrameMark { ts } => wire.send_message(NetworkFrameMark {
 				query_type: QueryResponseType::FrameMarkMsg,
 				timestamp: ts,
