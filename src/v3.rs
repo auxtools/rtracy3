@@ -181,6 +181,10 @@ pub enum Out {
 struct Cursor<'a> {
 	data: &'a [u8],
 	at: usize,
+	/// What the next timestamp delta is measured against. It starts at zero in
+	/// every chunk, so a chunk reads on its own even if the one before it was
+	/// never written.
+	last_ts: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -215,6 +219,18 @@ impl<'a> Cursor<'a> {
 		Some(String::from_utf8_lossy(self.take(len)?).into_owned())
 	}
 
+	/// A zigzag varint delta against the last timestamp read. `None` for a
+	/// truncated or non-canonical one, which takes the same path as a record
+	/// this reader cannot read.
+	fn ts(&mut self) -> Option<u64> {
+		let mut rest = self.data.get(self.at..)?;
+		let before = rest.len();
+		let delta = vint64::signed::decode(&mut rest).ok()?;
+		self.at += before - rest.len();
+		self.last_ts = self.last_ts.wrapping_add(delta as u64);
+		Some(self.last_ts)
+	}
+
 	fn record(&mut self) -> Option<Record> {
 		Some(match self.u8()? {
 			TAG_PROC_CATALOG => Record::Catalog {
@@ -224,23 +240,23 @@ impl<'a> Cursor<'a> {
 				line: self.u32()?,
 			},
 			TAG_ZONE_BEGIN => Record::Begin {
-				ts: self.u64()?,
+				ts: self.ts()?,
 				loc_id: self.u32()?,
 				kind: self.u8()?,
 			},
 			TAG_ZONE_END => Record::End {
-				ts: self.u64()?,
+				ts: self.ts()?,
 				reason: self.u8()?,
 			},
-			TAG_FRAME_MARK => Record::FrameMark { ts: self.u64()? },
+			TAG_FRAME_MARK => Record::FrameMark { ts: self.ts()? },
 			TAG_GAP => Record::Gap {
-				ts_start: self.u64()?,
-				ts_end: self.u64()?,
+				ts_start: self.ts()?,
+				ts_end: self.ts()?,
 				dropped: self.u64()?,
 				frames_dropped: self.u64()?,
 			},
 			TAG_END_OF_CAPTURE => {
-				let ts = self.u64()?;
+				let ts = self.ts()?;
 				let _total_dropped = self.u64()?;
 				let _stop_reason = self.u8()?;
 				Record::EndOfCapture { ts }
@@ -260,7 +276,11 @@ impl<'a> Cursor<'a> {
 
 /// Takes the whole file's opening bytes, magic included.
 pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
-	let mut cursor = Cursor { data: bytes, at: 0 };
+	let mut cursor = Cursor {
+		data: bytes,
+		at: 0,
+		last_ts: 0,
+	};
 	let short = || "utracy header ends early".to_owned();
 	if cursor.take(MAGIC.len()).ok_or_else(short)? != MAGIC {
 		return Err("not a utracy file".to_owned());
@@ -304,6 +324,8 @@ pub struct ChunkStream {
 	file: BufReader<File>,
 	raw: Vec<u8>,
 	at: usize,
+	/// Carried between records of the current chunk, and reset by `fill`.
+	last_ts: u64,
 	finished: bool,
 	next_chunk_at: u64,
 	/// Where the chunk currently being handed out starts, and how many of its
@@ -322,6 +344,7 @@ impl ChunkStream {
 			file,
 			raw: Vec::new(),
 			at: 0,
+			last_ts: 0,
 			finished: false,
 			next_chunk_at: offset,
 			chunk_start: offset,
@@ -362,6 +385,7 @@ impl ChunkStream {
 				self.next_chunk_at += 8 + compressed_len as u64;
 				self.raw = raw;
 				self.at = 0;
+				self.last_ts = 0;
 				self.index_in_chunk = 0;
 				true
 			}
@@ -382,10 +406,12 @@ impl Iterator for ChunkStream {
 		let mut cursor = Cursor {
 			data: &self.raw,
 			at: self.at,
+			last_ts: self.last_ts,
 		};
 		match cursor.record() {
 			Some(record) => {
 				self.at = cursor.at;
+				self.last_ts = cursor.last_ts;
 				self.index_in_chunk += 1;
 				Some(record)
 			}
@@ -1184,6 +1210,99 @@ mod tests {
 		// the three the end of the capture spends closing the worker's build:
 		// a switch to its thread, a recolor and the end itself
 		assert_eq!(whole.len() - truncated.len(), 5);
+	}
+
+	/// The writer drains sorted by thread, so a run of a compile worker's
+	/// records can step backwards in time against the game thread's last one.
+	/// The fixture does exactly that - the tick before this run ends at 8_900 -
+	/// so a delta read as unsigned, or with the zigzag sign dropped, lands
+	/// these in the future instead.
+	#[test]
+	fn a_backwards_step_between_threads_round_trips() {
+		let capture = capture(FIXTURE, "rtracy_v3_backwards.utracy");
+		let out: Vec<Out> = capture.replay(0, u64::MAX).unwrap().collect();
+		let mut thread = GAME_THREAD;
+		let mut worker = Vec::new();
+		for item in &out {
+			match *item {
+				Out::Thread { id } => thread = id,
+				Out::Begin { ts, .. } | Out::End { ts } if thread == WORKER => worker.push(ts),
+				_ => {}
+			}
+		}
+		assert_eq!(worker, [
+			8_300, 8_310, 8_400, 8_400, 8_500, 8_500, 8_550, 8_600, 8_700,
+			// the end of the capture closes the build it was still inside
+			10_000
+		]);
+	}
+
+	/// Every delta is measured within its own chunk, so a client resuming at a
+	/// chunk boundary rebuilds the same timestamps as one that walked the file
+	/// from the start. Get the reset wrong and the resumed run is offset by
+	/// whatever the earlier chunks added up to.
+	#[test]
+	fn resuming_at_a_chunk_boundary_gives_the_same_timestamps() {
+		let capture = capture(FIXTURE, "rtracy_v3_resume.utracy");
+		let stamps = |offset: u64| -> Vec<u64> {
+			super::ChunkStream::open(&capture.path, offset)
+				.unwrap()
+				.filter_map(|record| record.ts())
+				.collect()
+		};
+		let whole = stamps(capture.header.header_len);
+		assert!(!whole.is_empty());
+
+		// every chunk in the file, not just the one a client resumes on: the
+		// catalog chunk carries no timestamp, so starting there would agree
+		// whether or not the running value is reset
+		let mut offset = capture.header.header_len;
+		let mut checked = 0;
+		while offset < FIXTURE.len() as u64 {
+			let tail = stamps(offset);
+			assert_eq!(
+				whole[whole.len() - tail.len()..],
+				tail,
+				"from chunk at {offset}"
+			);
+			let at = offset as usize;
+			offset += 8 + u64::from(u32::from_le_bytes(FIXTURE[at..at + 4].try_into().unwrap()));
+			checked += 1;
+		}
+		assert_eq!(checked, 3);
+	}
+
+	/// A varint the crate rejects - here a zero written in the 9-byte form it
+	/// only uses for huge values - has to take the same path as any other
+	/// record this reader cannot read: stop, say so, do not panic.
+	#[test]
+	fn a_malformed_timestamp_stops_the_replay_without_panicking() {
+		let mut raw = vec![super::TAG_ZONE_END];
+		raw.extend_from_slice(&[0u8; 9]);
+		raw.push(0);
+		let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+
+		// in place of the fixture's last chunk, since the EndOfCapture in it
+		// would stop the replay before this one is ever read
+		let header_len = u32::from_le_bytes(FIXTURE[12..16].try_into().unwrap()) as usize;
+		let mut last = header_len;
+		let mut at = header_len;
+		while at < FIXTURE.len() {
+			last = at;
+			at += 8 + u32::from_le_bytes(FIXTURE[at..at + 4].try_into().unwrap()) as usize;
+		}
+		let mut bytes = FIXTURE[..last].to_vec();
+		bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+		bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+		bytes.extend_from_slice(&compressed);
+
+		let capture = capture(&bytes, "rtracy_v3_bad_varint.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		replay.by_ref().for_each(drop);
+		assert_eq!(
+			replay.problem(),
+			Some("a chunk holds a record this reader cannot read")
+		);
 	}
 
 	#[test]

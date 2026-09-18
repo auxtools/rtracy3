@@ -17,6 +17,12 @@ Only `.utracy` **v3**, which is what `crates/byond_tracy` writes: chunked, with
 the proc table in the body. `profiling/utracy_v3.md` is its spec, and `src/v3.rs`
 reads it. Anything else is rejected at the header with the version it found.
 
+Timestamps are not stored whole. Each one is a variable-width delta against the
+previous timestamp in the same chunk, which is about half the file's bytes. The
+chain restarts at every chunk, so resuming at a chunk boundary still rebuilds
+the real times, and a delta the reader cannot decode stops the replay the same
+way an unknown record tag does.
+
 Zone colors say how the proc ran - interpreted, resumed after a sleep, dmeow's
 compiled code, BYOND's own work, or dmeow building the proc rather than running
 it - and a zone recolors as it closes if a runtime error unwound through it, a
