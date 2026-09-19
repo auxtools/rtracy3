@@ -9,7 +9,7 @@
 //! whole chunk.
 
 use std::{
-	collections::{HashMap, VecDeque},
+	collections::{HashMap, HashSet, VecDeque},
 	fs::File,
 	hash::{DefaultHasher, Hash, Hasher},
 	io::{self, BufReader, Read, Seek, SeekFrom},
@@ -30,6 +30,11 @@ const TAG_END_OF_CAPTURE: u8 = 6;
 const TAG_THREAD_CONTEXT: u8 = 7;
 const TAG_THREAD_NAME: u8 = 8;
 const TAG_MESSAGE: u8 = 9;
+const TAG_PLOT_CONFIG: u8 = 10;
+const TAG_PLOT_SAMPLE: u8 = 11;
+const TAG_SECTION_SETUP: u8 = 12;
+const TAG_SECTION_ENTER: u8 = 13;
+const TAG_SECTION_LEAVE: u8 = 14;
 
 const REASON_RUNTIME_ERROR: u8 = 1;
 const REASON_RESTARTED: u8 = 2;
@@ -38,6 +43,9 @@ const REASON_CUT: u8 = 4;
 const KIND_ENGINE: u8 = 3;
 const KIND_COMPILE: u8 = 4;
 const NO_LINE: u32 = u32::MAX;
+/// Bits in a PlotConfig record's `flags`.
+const PLOT_STEPS: u8 = 1;
+const PLOT_FILL: u8 = 2;
 
 /// BYOND's own thread, which the file belongs to until a ThreadContext record
 /// says otherwise.
@@ -48,6 +56,7 @@ const GAME_THREAD_NAME: &str = "Main";
 /// one number space without a table big enough to hold all three.
 const TAG_BITS: u32 = 3;
 const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
+const TAG_RESUMED: u64 = 1;
 const TAG_ENGINE: u64 = 3;
 const TAG_GAP_ZONE: u64 = 4;
 const TAG_COMPILE: u64 = 5;
@@ -179,18 +188,49 @@ pub enum Record {
 		severity: u8,
 		text: String,
 	},
+	PlotConfig {
+		plot_id: u16,
+		format: u8,
+		flags: u8,
+		color: u32,
+		name: String,
+	},
+	PlotSample {
+		ts: u64,
+		plot_id: u16,
+		value: f64,
+	},
+	SectionSetup {
+		category: u16,
+		name: String,
+	},
+	SectionEnter {
+		ts: u64,
+		section_id: u32,
+		category: u16,
+		text: String,
+	},
+	SectionLeave {
+		ts: u64,
+		section_id: u32,
+	},
 }
 
 impl Record {
 	fn ts(&self) -> Option<u64> {
 		match *self {
-			Record::Catalog { .. } | Record::ThreadContext { .. } | Record::ThreadName { .. } => {
-				None
-			}
+			Record::Catalog { .. }
+			| Record::ThreadContext { .. }
+			| Record::ThreadName { .. }
+			| Record::PlotConfig { .. }
+			| Record::SectionSetup { .. } => None,
 			Record::Begin { ts, .. }
 			| Record::End { ts, .. }
 			| Record::FrameMark { ts }
 			| Record::Message { ts, .. }
+			| Record::PlotSample { ts, .. }
+			| Record::SectionEnter { ts, .. }
+			| Record::SectionLeave { ts, .. }
 			| Record::EndOfCapture { ts } => Some(ts),
 			Record::Gap { ts_end, .. } => Some(ts_end),
 		}
@@ -244,6 +284,48 @@ pub enum Out {
 	/// reads their timestamp whole rather than against a thread's last one.
 	Thread {
 		id: u32,
+	},
+	/// How one plot is drawn. `name` is the pointer Tracy asks about with
+	/// `ServerQueryPlotName`, so it doubles as the plot's identity.
+	PlotConfig {
+		name: u64,
+		format: u8,
+		steps: u8,
+		fill: u8,
+		color: u32,
+	},
+	PlotSample {
+		ts: u64,
+		name: u64,
+		value: f64,
+	},
+	/// What one category of bands is called. `text` is a string pointer the
+	/// server sends inline just before the message.
+	SectionSetup {
+		category: u16,
+		text: u64,
+	},
+	SectionEnter {
+		ts: u64,
+		id: u32,
+		category: u16,
+		text: u64,
+	},
+	SectionLeave {
+		ts: u64,
+		id: u32,
+	},
+	/// The zones after this go on a row of their own until the matching
+	/// [`Out::FiberLeave`]. `fiber` is both the row's identity and the pointer
+	/// Tracy asks its name about with `ServerQueryFiberName`.
+	FiberEnter {
+		ts: u64,
+		fiber: u64,
+		thread: u32,
+	},
+	FiberLeave {
+		ts: u64,
+		thread: u32,
 	},
 }
 
@@ -341,6 +423,32 @@ impl<'a> Cursor<'a> {
 				ts: self.ts()?,
 				severity: self.u8()?,
 				text: self.string()?,
+			},
+			TAG_PLOT_CONFIG => Record::PlotConfig {
+				plot_id: self.u16()?,
+				format: self.u8()?,
+				flags: self.u8()?,
+				color: self.u32()?,
+				name: self.string()?,
+			},
+			TAG_PLOT_SAMPLE => Record::PlotSample {
+				ts: self.ts()?,
+				plot_id: self.u16()?,
+				value: self.f64()?,
+			},
+			TAG_SECTION_SETUP => Record::SectionSetup {
+				category: self.u16()?,
+				name: self.string()?,
+			},
+			TAG_SECTION_ENTER => Record::SectionEnter {
+				ts: self.ts()?,
+				section_id: self.u32()?,
+				category: self.u16()?,
+				text: self.string()?,
+			},
+			TAG_SECTION_LEAVE => Record::SectionLeave {
+				ts: self.ts()?,
+				section_id: self.u32()?,
 			},
 			// records carry no length, so there is no way to find the next one
 			_ => return None,
@@ -709,6 +817,17 @@ pub struct Replay<'l> {
 	/// table runs to six figures and most procs never run as more than one
 	/// kind.
 	functions: HashMap<u64, u64>,
+	/// A plot's file-local id to the string pointer Tracy knows it by.
+	plot_names: HashMap<u16, u64>,
+	/// Sections whose Enter has gone out. A Leave for anything else must not be
+	/// sent: Tracy files an unmatched one as pending and hands it the next band
+	/// that reuses the number.
+	open_sections: HashSet<u32>,
+	/// Off unless `--fibers` was passed.
+	fibers: bool,
+	/// Per thread, where in [`Replay::open`] the zone that started the current
+	/// wake-up sits. Popping that zone is what ends the fiber.
+	fiber_root: HashMap<u32, usize>,
 	gaps: u64,
 	done: bool,
 	pub frame: u64,
@@ -716,7 +835,13 @@ pub struct Replay<'l> {
 }
 
 impl<'l> Replay<'l> {
-	pub fn new(stream: ChunkStream, catalog: &'l Catalog, skip: u64, limit: u64) -> Self {
+	pub fn new(
+		stream: ChunkStream,
+		catalog: &'l Catalog,
+		skip: u64,
+		limit: u64,
+		fibers: bool,
+	) -> Self {
 		Self {
 			stream,
 			catalog,
@@ -731,6 +856,10 @@ impl<'l> Replay<'l> {
 			gap_locations: HashMap::new(),
 			strings: HashMap::new(),
 			functions: HashMap::new(),
+			plot_names: HashMap::new(),
+			open_sections: HashSet::new(),
+			fibers,
+			fiber_root: HashMap::new(),
 			gaps: 0,
 			done: false,
 			frame: 0,
@@ -834,9 +963,43 @@ impl<'l> Replay<'l> {
 		self.pending.push_back(Out::Thread { id: self.thread });
 	}
 
+	/// A resumed zone with nothing but engine zones open above it is a DM proc
+	/// the scheduler woke up: BYOND unwinds the C stack when a proc sleeps, so
+	/// nothing of the old call is still open when it comes back. The same test
+	/// keeps the two lookalikes off a fiber row - an inner frame of the same
+	/// wake-up has the root open above it, and dmeow handing a half-run frame
+	/// back always sits inside the JIT zone it deopted from.
+	///
+	/// The fiber's identity is the proc's own unsuffixed name pointer, so every
+	/// wake-up of one proc lands on one row.
+	fn wake_up(&self, location: u64) -> Option<u64> {
+		if !self.fibers || location & TAG_MASK != TAG_RESUMED {
+			return None;
+		}
+		let engine_only = self
+			.open
+			.get(&self.thread)
+			.is_none_or(|open| open.iter().all(|held| held & TAG_MASK == TAG_ENGINE));
+		if !engine_only {
+			return None;
+		}
+		// a location with no catalog entry has no name to put on the row
+		Some(self.catalog.source_location(location)?.function).filter(|name| *name != 0)
+	}
+
 	fn begin(&mut self, ts: u64, location: u64) {
 		self.label_kind(location);
 		self.on_thread();
+		if let Some(fiber) = self.wake_up(location) {
+			// Tracy resolves this against the thread context it was last told
+			// about, so the switch above has to have gone out first
+			self.pending.push_back(Out::FiberEnter {
+				ts,
+				fiber,
+				thread: self.thread,
+			});
+			self.fiber_root.insert(self.thread, self.open_here());
+		}
 		self.open.entry(self.thread).or_default().push(location);
 		self.pending.push_back(Out::Begin { ts, location });
 	}
@@ -859,6 +1022,17 @@ impl<'l> Replay<'l> {
 			}
 		}
 		self.pending.push_back(Out::End { ts });
+		// A stray FiberLeave sets Failure::FiberLeave in Tracy's worker and
+		// kills the whole trace load, so this only fires on the exact zone that
+		// opened the fiber. Living in `end` is what makes the gap and limit
+		// paths right for free: both close their zones through here.
+		if self.fiber_root.get(&self.thread) == Some(&self.open_here()) {
+			self.fiber_root.remove(&self.thread);
+			self.pending.push_back(Out::FiberLeave {
+				ts,
+				thread: self.thread,
+			});
+		}
 	}
 
 	fn open_here(&self) -> usize {
@@ -875,7 +1049,8 @@ impl<'l> Replay<'l> {
 
 	/// Every thread, for the two endings that stop the whole replay. A zone
 	/// still open then did not return - the replay stopped inside it - so it
-	/// gets the same grey the writer's own cut ends get.
+	/// gets the same grey the writer's own cut ends get. Sections still open
+	/// end here too, since the file leaves them open on purpose.
 	fn close_every_thread(&mut self, ts: u64) {
 		let threads: Vec<(u32, usize)> = self
 			.open
@@ -887,6 +1062,12 @@ impl<'l> Replay<'l> {
 			for _ in 0..open {
 				self.end(ts, Some(REASON_CUT));
 			}
+		}
+		// sorted, so replaying one file twice gives Tracy the same stream
+		let mut sections: Vec<u32> = self.open_sections.drain().collect();
+		sections.sort_unstable();
+		for id in sections {
+			self.pending.push_back(Out::SectionLeave { ts, id });
 		}
 	}
 
@@ -979,6 +1160,58 @@ impl Iterator for Replay<'_> {
 							rgb: MESSAGE_COLORS[usize::from(severity)],
 							severity,
 						});
+					}
+				}
+				// Neither carries a time, so both go out whatever the skip
+				// window: they describe things the records after them refer to.
+				Record::PlotConfig {
+					plot_id,
+					format,
+					flags,
+					color,
+					name,
+				} => {
+					let name = self.intern(name);
+					self.plot_names.insert(plot_id, name);
+					self.pending.push_back(Out::PlotConfig {
+						name,
+						format,
+						steps: u8::from(flags & PLOT_STEPS != 0),
+						fill: u8::from(flags & PLOT_FILL != 0),
+						color,
+					});
+				}
+				Record::SectionSetup { category, name } => {
+					let text = self.intern(name);
+					self.pending.push_back(Out::SectionSetup { category, text });
+				}
+				Record::PlotSample { ts, plot_id, value } => {
+					// a sample whose config never arrived has no name to send
+					if let (true, Some(&name)) = (live, self.plot_names.get(&plot_id)) {
+						self.pending.push_back(Out::PlotSample { ts, name, value });
+					}
+				}
+				Record::SectionEnter {
+					ts,
+					section_id,
+					category,
+					text,
+				} => {
+					if live {
+						let text = self.intern(text);
+						self.open_sections.insert(section_id);
+						self.pending.push_back(Out::SectionEnter {
+							ts,
+							id: section_id,
+							category,
+							text,
+						});
+					}
+				}
+				Record::SectionLeave { ts, section_id } => {
+					if self.open_sections.remove(&section_id) {
+						self.pending
+							.push_back(Out::SectionLeave { ts, id: section_id });
 					}
 				}
 				Record::ThreadContext { thread_id } => self.thread = thread_id,
@@ -1080,12 +1313,12 @@ impl Capture {
 
 	/// A fresh stream positioned at the first record that is not a catalog
 	/// entry, so a second connection does not decompress the catalog again.
-	pub fn replay(&self, skip: u64, limit: u64) -> io::Result<Replay<'_>> {
+	pub fn replay(&self, skip: u64, limit: u64, fibers: bool) -> io::Result<Replay<'_>> {
 		let mut stream = ChunkStream::open(&self.path, self.catalog.events_chunk_at)?;
 		for _ in 0..self.catalog.skip_records {
 			stream.next();
 		}
-		Ok(Replay::new(stream, &self.catalog, skip, limit))
+		Ok(Replay::new(stream, &self.catalog, skip, limit, fibers))
 	}
 }
 
@@ -1167,13 +1400,22 @@ mod tests {
 			zero < capture.header.epoch_tsc,
 			"the fixture's events run ahead of its epoch, which is the case worth guarding"
 		);
-		for item in capture.replay(0, u64::MAX).unwrap() {
+		for item in capture.replay(0, u64::MAX, false).unwrap() {
 			let ts = match item {
 				Out::Begin { ts, .. }
 				| Out::End { ts }
 				| Out::FrameMark { ts }
-				| Out::Message { ts, .. } => ts,
-				Out::Color { .. } | Out::Name { .. } | Out::Thread { .. } => continue,
+				| Out::Message { ts, .. }
+				| Out::PlotSample { ts, .. }
+				| Out::SectionEnter { ts, .. }
+				| Out::SectionLeave { ts, .. }
+				| Out::FiberEnter { ts, .. }
+				| Out::FiberLeave { ts, .. } => ts,
+				Out::Color { .. }
+				| Out::Name { .. }
+				| Out::Thread { .. }
+				| Out::PlotConfig { .. }
+				| Out::SectionSetup { .. } => continue,
 			};
 			assert!(ts >= zero, "{item:?} is before the trace starts at {zero}");
 		}
@@ -1182,7 +1424,7 @@ mod tests {
 	#[test]
 	fn a_gap_closes_what_it_swallowed_and_keeps_the_tick_count() {
 		let capture = capture(FIXTURE, "rtracy_v3_gap.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert!(replay.clean_end);
 		assert_balanced(&out);
@@ -1216,7 +1458,7 @@ mod tests {
 	#[test]
 	fn an_abnormal_end_recolors_and_renames_the_zone_it_closes() {
 		let capture = capture(FIXTURE, "rtracy_v3_colors.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		let colors: Vec<[u8; 3]> = out
 			.iter()
@@ -1270,7 +1512,7 @@ mod tests {
 	#[test]
 	fn a_procs_kinds_get_their_own_names() {
 		let capture = capture(FIXTURE, "rtracy_v3_kinds.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		let zones = zones_by_thread(&replay, &out);
 		let game: Vec<&str> = zones
@@ -1326,7 +1568,7 @@ mod tests {
 	#[test]
 	fn a_workers_builds_replay_under_its_own_thread() {
 		let capture = capture(FIXTURE, "rtracy_v3_threads.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert_balanced(&out);
 		assert_eq!(replay.thread_name(WORKER), "dmeow-compile-0");
@@ -1375,7 +1617,7 @@ mod tests {
 	#[test]
 	fn a_message_lands_on_its_own_thread_with_its_severity_color() {
 		let capture = capture(FIXTURE, "rtracy_v3_messages.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert_eq!(messages(&replay, &out), [
 			(
@@ -1398,7 +1640,7 @@ mod tests {
 	#[test]
 	fn a_skip_past_a_message_drops_it() {
 		let capture = capture(FIXTURE, "rtracy_v3_message_skip.utracy");
-		let mut replay = capture.replay(4, u64::MAX).unwrap();
+		let mut replay = capture.replay(4, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		let left = messages(&replay, &out);
 		assert_eq!(left.len(), 1, "{left:?}");
@@ -1410,7 +1652,7 @@ mod tests {
 		let capture = capture(FIXTURE, "rtracy_v3_skip_before.utracy");
 		// skipping tick 1 leaves tick 2 - the one open when the ring filled -
 		// on the wire, so the gap has a zone to close and one to show
-		let mut replay = capture.replay(1, u64::MAX).unwrap();
+		let mut replay = capture.replay(1, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert_eq!(marks(&out), 3);
 		assert_balanced(&out);
@@ -1432,10 +1674,16 @@ mod tests {
 		let capture = capture(FIXTURE, "rtracy_v3_skip.utracy");
 		// ticks 1 and 2 are written, the gap stands for ticks 3, 4 and 5, so
 		// skipping 4 has to land on the written tick 6
-		let mut replay = capture.replay(4, u64::MAX).unwrap();
+		let mut replay = capture.replay(4, u64::MAX, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert_eq!(marks(&out), 2);
-		assert_eq!(out.first(), Some(&Out::FrameMark { ts: 8_000 }));
+		// a plot config and a section setup carry no time, so they go out
+		// whatever the skip window; the first thing that does is tick 6
+		assert_eq!(
+			out.iter()
+				.find(|item| !matches!(item, Out::PlotConfig { .. } | Out::SectionSetup { .. })),
+			Some(&Out::FrameMark { ts: 8_000 })
+		);
 		assert_balanced(&out);
 		// the gap itself is behind the skip point, so it emits nothing
 		assert!(replay.gap_location(4).is_none());
@@ -1444,22 +1692,205 @@ mod tests {
 	#[test]
 	fn a_limit_stops_the_replay_with_no_zone_left_open() {
 		let capture = capture(FIXTURE, "rtracy_v3_limit.utracy");
-		let mut replay = capture.replay(0, 1).unwrap();
+		let mut replay = capture.replay(0, 1, false).unwrap();
 		let out: Vec<Out> = replay.by_ref().collect();
 		assert_eq!(marks(&out), 1);
 		assert!(!replay.clean_end);
 		assert_balanced(&out);
 	}
 
+	/// Every band boundary, as the label Tracy would show for it.
+	fn sections(replay: &super::Replay<'_>, out: &[Out]) -> Vec<(u64, u32, String)> {
+		out.iter()
+			.filter_map(|item| match *item {
+				Out::SectionEnter { ts, id, text, .. } => {
+					Some((ts, id, replay.string(text).unwrap_or_default()))
+				}
+				Out::SectionLeave { ts, id } => Some((ts, id, "leave".to_owned())),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Tracy appends plot samples without sorting, so one that arrives out of
+	/// order draws a line back through the graph. The config also has to reach
+	/// Tracy before the first sample, or the sample names a plot Tracy has not
+	/// heard of.
+	#[test]
+	fn a_plots_samples_arrive_named_and_in_time_order() {
+		let capture = capture(FIXTURE, "rtracy_v3_plots.utracy");
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let config_at = out
+			.iter()
+			.position(|item| matches!(item, Out::PlotConfig { .. }))
+			.expect("no plot config");
+		let Out::PlotConfig {
+			name, format, fill, ..
+		} = out[config_at]
+		else {
+			unreachable!()
+		};
+		assert_eq!(replay.string(name).as_deref(), Some("tick_usage"));
+		// percentage, filled, as the fixture asks for
+		assert_eq!((format, fill), (2, 1));
+
+		let samples: Vec<(usize, u64, f64)> = out
+			.iter()
+			.enumerate()
+			.filter_map(|(at, item)| match *item {
+				Out::PlotSample {
+					ts,
+					name: sample,
+					value,
+				} => {
+					assert_eq!(sample, name, "a sample under an unannounced plot");
+					Some((at, ts, value))
+				}
+				_ => None,
+			})
+			.collect();
+		assert_eq!(
+			samples.iter().map(|(_, ts, _)| *ts).collect::<Vec<u64>>(),
+			[2_060, 9_070]
+		);
+		assert!(samples[0].0 > config_at, "a sample ahead of its config");
+	}
+
+	#[test]
+	fn a_section_open_at_the_end_of_the_capture_is_closed() {
+		let capture = capture(FIXTURE, "rtracy_v3_sections.utracy");
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let setups: Vec<Out> = out
+			.iter()
+			.filter(|item| matches!(item, Out::SectionSetup { .. }))
+			.copied()
+			.collect();
+		assert_eq!(setups.len(), 1);
+		let Out::SectionSetup { category, text } = setups[0] else {
+			unreachable!()
+		};
+		assert_eq!(
+			(category, replay.string(text).as_deref()),
+			(0, Some("dmeow window"))
+		);
+
+		assert_eq!(sections(&replay, &out), [
+			(2_050, 0, "warmup".to_owned()),
+			(9_050, 0, "leave".to_owned()),
+			(9_060, 1, "measure".to_owned()),
+			// nothing in the file leaves this one; the end of the capture does
+			(10_000, 1, "leave".to_owned()),
+		]);
+	}
+
+	/// A leave whose enter never went out must be dropped. Tracy files an
+	/// unmatched one as pending and silently hands it the next band that reuses
+	/// the id, so the band lands on the wrong label rather than failing loudly.
+	#[test]
+	fn a_skip_past_a_sections_enter_drops_its_leave() {
+		let capture = capture(FIXTURE, "rtracy_v3_section_skip.utracy");
+		let mut replay = capture.replay(4, u64::MAX, false).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(sections(&replay, &out), [
+			(9_060, 1, "measure".to_owned()),
+			(10_000, 1, "leave".to_owned()),
+		]);
+	}
+
+	#[test]
+	fn a_limit_closes_the_section_it_stops_inside() {
+		let capture = capture(FIXTURE, "rtracy_v3_section_limit.utracy");
+		let mut replay = capture.replay(0, 1, false).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(sections(&replay, &out), [
+			(2_050, 0, "warmup".to_owned()),
+			// the limit stops the replay at tick 2, so the band ends there
+			(3_000, 0, "leave".to_owned()),
+		]);
+	}
+
+	/// The fixture holds three resumed zones: one real wake-up directly under
+	/// `server_tick`, one nested inside that wake-up, and dmeow's deopt
+	/// hand-back nested inside the JIT zone it bailed from. Only the first is a
+	/// fiber, and getting that wrong puts every deopt on a fake row.
+	#[test]
+	fn only_a_real_wake_up_gets_a_fiber_row() {
+		let capture = capture(FIXTURE, "rtracy_v3_fibers.utracy");
+		let mut replay = capture.replay(0, u64::MAX, true).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let fibers: Vec<Out> = out
+			.iter()
+			.filter(|item| matches!(item, Out::FiberEnter { .. } | Out::FiberLeave { .. }))
+			.copied()
+			.collect();
+		let Some(&Out::FiberEnter { ts, fiber, thread }) = fibers.first() else {
+			panic!("no fiber at all: {fibers:?}");
+		};
+		assert_eq!((ts, thread), (8_210, GAME_THREAD));
+		// the row is named after the proc, with no kind suffix
+		assert_eq!(
+			replay.string(fiber).as_deref(),
+			Some("/datum/controller/proc/fire")
+		);
+		assert_eq!(fibers.len(), 2, "{fibers:?}");
+		assert_eq!(fibers[1], Out::FiberLeave {
+			ts: 8_260,
+			thread: GAME_THREAD
+		});
+	}
+
+	/// A leave Tracy never saw an enter for sets `Failure::FiberLeave` and
+	/// kills the whole trace load, so the pairing has to hold on every path out
+	/// of a zone, the gap and the limit included.
+	#[test]
+	fn every_fiber_leave_has_its_enter() {
+		let capture = capture(FIXTURE, "rtracy_v3_fiber_pairs.utracy");
+		for (skip, limit) in [(0, u64::MAX), (1, u64::MAX), (4, u64::MAX), (0, 6), (0, 1)] {
+			let mut inside: HashMap<u32, bool> = HashMap::new();
+			for item in capture.replay(skip, limit, true).unwrap() {
+				match item {
+					Out::FiberEnter { thread, .. } => {
+						assert!(
+							!inside.get(&thread).copied().unwrap_or(false),
+							"two enters in a row on {thread}, skip {skip} limit {limit}"
+						);
+						inside.insert(thread, true);
+					}
+					Out::FiberLeave { thread, .. } => {
+						assert!(
+							inside.get(&thread).copied().unwrap_or(false),
+							"a leave with no enter on {thread}, skip {skip} limit {limit}"
+						);
+						inside.insert(thread, false);
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn without_the_flag_no_fiber_is_produced_at_all() {
+		let capture = capture(FIXTURE, "rtracy_v3_no_fibers.utracy");
+		let out: Vec<Out> = capture.replay(0, u64::MAX, false).unwrap().collect();
+		assert!(
+			!out.iter()
+				.any(|item| matches!(item, Out::FiberEnter { .. } | Out::FiberLeave { .. })),
+			"the flag is off and a fiber still went out"
+		);
+	}
+
 	#[test]
 	fn a_file_cut_mid_chunk_keeps_every_whole_chunk_before_it() {
 		let whole: Vec<Out> = capture(FIXTURE, "rtracy_v3_whole.utracy")
-			.replay(0, u64::MAX)
+			.replay(0, u64::MAX, false)
 			.unwrap()
 			.collect();
 
 		let cut = capture(&FIXTURE[..FIXTURE.len() - 4], "rtracy_v3_cut.utracy");
-		let mut replay = cut.replay(0, u64::MAX).unwrap();
+		let mut replay = cut.replay(0, u64::MAX, false).unwrap();
 		let truncated: Vec<Out> = replay.by_ref().collect();
 		assert!(!replay.clean_end, "a cut file has no EndOfCapture");
 		assert_eq!(replay.problem(), None, "a short tail is not a bad chunk");
@@ -1469,9 +1900,9 @@ mod tests {
 		);
 		// the last chunk held the cut end, with the recolor and the rename in
 		// front of it, plus the four the end of the capture spends closing the
-		// worker's build: a switch to its thread, a recolor, a rename and the
-		// end itself
-		assert_eq!(whole.len() - truncated.len(), 7);
+		// worker's build - a switch to its thread, a recolor, a rename and the
+		// end itself - plus the leave for the section still open at the stop
+		assert_eq!(whole.len() - truncated.len(), 8);
 	}
 
 	/// The writer drains sorted by thread, so a run of a compile worker's
@@ -1482,7 +1913,7 @@ mod tests {
 	#[test]
 	fn a_backwards_step_between_threads_round_trips() {
 		let capture = capture(FIXTURE, "rtracy_v3_backwards.utracy");
-		let out: Vec<Out> = capture.replay(0, u64::MAX).unwrap().collect();
+		let out: Vec<Out> = capture.replay(0, u64::MAX, false).unwrap().collect();
 		let mut thread = GAME_THREAD;
 		let mut worker = Vec::new();
 		for item in &out {
@@ -1559,7 +1990,7 @@ mod tests {
 		bytes.extend_from_slice(&compressed);
 
 		let capture = capture(&bytes, "rtracy_v3_bad_varint.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		replay.by_ref().for_each(drop);
 		assert_eq!(
 			replay.problem(),
@@ -1573,7 +2004,7 @@ mod tests {
 		let at = bytes.len() - 4;
 		bytes[at] ^= 0xFF;
 		let capture = capture(&bytes, "rtracy_v3_corrupt.utracy");
-		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let mut replay = capture.replay(0, u64::MAX, false).unwrap();
 		replay.by_ref().for_each(drop);
 		assert!(!replay.clean_end);
 		assert!(

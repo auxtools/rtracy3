@@ -201,6 +201,72 @@ pub struct NetworkMessageColor {
 	pub metadata: u8,
 }
 
+/// `QueuePlotConfig`, `TracyQueue.hpp:798`. `name` is a pointer Tracy asks
+/// about with `ServerQueryPlotName`.
+#[derive(Encode, Debug)]
+pub struct NetworkPlotConfig {
+	pub query_type: QueryResponseType,
+	pub name: u64,
+	pub plot_type: u8,
+	pub step: u8,
+	pub fill: u8,
+	pub color: u32,
+}
+
+/// `QueuePlotDataBase` plus a double, `TracyQueue.hpp:394`. The timestamp is a
+/// delta, the same running value zone begins and ends use.
+#[derive(Encode, Debug)]
+pub struct NetworkPlotData {
+	pub query_type: QueryResponseType,
+	pub name: u64,
+	pub timestamp: i64,
+	pub value: f64,
+}
+
+/// `QueueSectionSetup`, `TracyQueue.hpp:334`. Its name rides in a
+/// [`SingleString`] sent just before it.
+#[derive(Encode, Debug)]
+pub struct NetworkSectionSetup {
+	pub query_type: QueryResponseType,
+	pub category: u16,
+}
+
+/// `QueueSectionEnter`, `TracyQueue.hpp:315`. Its label rides in a
+/// [`SingleString`] sent just before it.
+#[derive(Encode, Debug)]
+pub struct NetworkSectionEnter {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+	pub id: u32,
+	pub category: u16,
+}
+
+#[derive(Encode, Debug)]
+pub struct NetworkSectionLeave {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+	pub id: u32,
+}
+
+/// `QueueFiberEnter`, `TracyQueue.hpp:301`. `fiber` is a pointer Tracy asks
+/// about with `ServerQueryFiberName`, and `group_hint` decides where the row
+/// sorts against the real threads.
+#[derive(Encode, Debug)]
+pub struct NetworkFiberEnter {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+	pub fiber: u64,
+	pub thread: u32,
+	pub group_hint: i32,
+}
+
+#[derive(Encode, Debug)]
+pub struct NetworkFiberLeave {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+	pub thread: u32,
+}
+
 #[derive(Encode, Debug)]
 pub struct NetworkThreadContext {
 	pub query_type: QueryResponseType,

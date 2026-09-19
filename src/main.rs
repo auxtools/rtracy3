@@ -33,6 +33,12 @@ struct CliArgs {
 	/// in Tracy opens its source
 	#[arg(short = 'r', long)]
 	source_root: Option<PathBuf>,
+
+	/// Put each sleeping proc's wake-ups on a Tracy row of its own, named after
+	/// the proc, instead of leaving them among everything else that ran between
+	/// naps
+	#[arg(long)]
+	fibers: bool,
 }
 
 fn main() {
@@ -73,8 +79,9 @@ fn main() {
 		.source_root
 		.map(|root| &*Box::leak(root.into_boxed_path()));
 	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
+	let fibers = args.fibers;
 	listen(args.port, |stream| {
-		let replay = match capture.replay(skip, limit) {
+		let replay = match capture.replay(skip, limit, fibers) {
 			Ok(replay) => replay,
 			Err(err) => {
 				println!("Could not reopen the capture: {err}");

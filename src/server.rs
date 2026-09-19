@@ -12,12 +12,14 @@ use lz4::block::compress;
 
 use crate::{
 	structs::{
-		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader, NetworkMessageColor,
-		NetworkMessageSourceLocation, NetworkMessageString, NetworkQuery, NetworkSourceCode,
-		NetworkSourceCodeData, NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16,
-		NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16, NetworkZoneEnd32,
-		PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION, QueryResponseType,
-		ServerQueryType, SingleString, U16SizeString, WriterBox,
+		BINCODE_CONFIG, HandshakeStatus, NetworkFiberEnter, NetworkFiberLeave, NetworkFrameMark,
+		NetworkHeader, NetworkMessageColor, NetworkMessageSourceLocation, NetworkMessageString,
+		NetworkPlotConfig, NetworkPlotData, NetworkQuery, NetworkSectionEnter, NetworkSectionLeave,
+		NetworkSectionSetup, NetworkSourceCode, NetworkSourceCodeData, NetworkThreadContext,
+		NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd,
+		NetworkZoneEnd16, NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT,
+		PROTOCOL_VERSION, QueryResponseType, ServerQueryType, SingleString, U16SizeString,
+		WriterBox,
 	},
 	v3,
 };
@@ -29,6 +31,10 @@ const MAX_SOURCE_BYTES: u64 = 262_144 - 16;
 /// A file name, in pieces of 12 bytes. Real ones are well under this; the cap
 /// only stops a nonsense length from making rtracy reserve a lot of memory.
 const MAX_TRANSFER: usize = 4 * 1024;
+/// Tracy sorts its rows on this and gives an ordinary thread 0
+/// (`NoticeThreadReal`, `TracyWorker.cpp:3563`), so the DM rows land together
+/// after Main and the compile workers.
+const FIBER_GROUP_HINT: i32 = 1;
 
 /// The socket half of a client: buffering, compression, Tracy's delta
 /// timestamps, and the query loop.
@@ -104,6 +110,16 @@ impl Wire<'_> {
 				source_location,
 			}),
 		}
+	}
+
+	/// Plot samples, sections and fibers all take their time as a delta against
+	/// the same running value zones use (`RefTime( m_refTimeThread, ... )` in
+	/// tracy 0.14), and none of them has a 16- or 32-bit compact form, so the
+	/// delta goes out whole with no protocol offset added back.
+	fn delta(&mut self, timestamp: i64) -> i64 {
+		let dt = timestamp - self.timestamp;
+		self.timestamp = timestamp;
+		dt
 	}
 
 	fn send_zone_end(&mut self, timestamp: i64) -> Result<(), String> {
@@ -208,6 +224,22 @@ impl Wire<'_> {
 					let name = replay.thread_name(request.pointer as u32).to_owned();
 					self.send_message(NetworkMessageString {
 						query_type: QueryResponseType::ThreadName,
+						pointer: request.pointer,
+						string: U16SizeString(&name),
+					})?;
+				}
+				// Both name something by the pointer it was announced under, so
+				// they answer out of the same string table a zone name does.
+				ServerQueryType::ServerQueryPlotName | ServerQueryType::ServerQueryFiberName => {
+					let response = match request.query_type {
+						ServerQueryType::ServerQueryPlotName => QueryResponseType::PlotName,
+						_ => QueryResponseType::FiberName,
+					};
+					let name = replay
+						.string(request.pointer)
+						.unwrap_or_else(|| "Unkn".into());
+					self.send_message(NetworkMessageString {
+						query_type: response,
 						pointer: request.pointer,
 						string: U16SizeString(&name),
 					})?;
@@ -447,6 +479,79 @@ pub fn handle_client(
 				name: 0,
 			})?,
 			v3::Out::Thread { id } => wire.send_thread(id)?,
+			v3::Out::PlotConfig {
+				name,
+				format,
+				steps,
+				fill,
+				color,
+			} => wire.send_message(NetworkPlotConfig {
+				query_type: QueryResponseType::PlotConfig,
+				name,
+				plot_type: format,
+				step: steps,
+				fill,
+				color,
+			})?,
+			v3::Out::PlotSample { ts, name, value } => {
+				let timestamp = wire.delta(ts as i64);
+				wire.send_message(NetworkPlotData {
+					query_type: QueryResponseType::PlotDataDouble,
+					name,
+					timestamp,
+					value,
+				})?;
+			}
+			v3::Out::SectionSetup { category, text } => {
+				let name = replay.string(text).unwrap_or_default();
+				wire.send_message(SingleString(&name))?;
+				wire.send_message(NetworkSectionSetup {
+					query_type: QueryResponseType::SectionSetup,
+					category,
+				})?;
+			}
+			v3::Out::SectionEnter {
+				ts,
+				id,
+				category,
+				text,
+			} => {
+				let label = replay.string(text).unwrap_or_default();
+				wire.send_message(SingleString(&label))?;
+				let timestamp = wire.delta(ts as i64);
+				wire.send_message(NetworkSectionEnter {
+					query_type: QueryResponseType::SectionEnter,
+					timestamp,
+					id,
+					category,
+				})?;
+			}
+			v3::Out::SectionLeave { ts, id } => {
+				let timestamp = wire.delta(ts as i64);
+				wire.send_message(NetworkSectionLeave {
+					query_type: QueryResponseType::SectionLeave,
+					timestamp,
+					id,
+				})?;
+			}
+			v3::Out::FiberEnter { ts, fiber, thread } => {
+				let timestamp = wire.delta(ts as i64);
+				wire.send_message(NetworkFiberEnter {
+					query_type: QueryResponseType::FiberEnter,
+					timestamp,
+					fiber,
+					thread,
+					group_hint: FIBER_GROUP_HINT,
+				})?;
+			}
+			v3::Out::FiberLeave { ts, thread } => {
+				let timestamp = wire.delta(ts as i64);
+				wire.send_message(NetworkFiberLeave {
+					query_type: QueryResponseType::FiberLeave,
+					timestamp,
+					thread,
+				})?;
+			}
 		}
 		sent += 1;
 		if sent.is_multiple_of(10000) {
