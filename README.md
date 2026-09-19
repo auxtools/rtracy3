@@ -77,30 +77,20 @@ A band the capture leaves open at the stop is closed at the stop time, and a
 band whose start is behind `-s` is dropped whole rather than sent as a lone end.
 What writes them: `crates/byond_tracy/README.md` § Plots and § Sections.
 
-## Fibers
+## Reading a wake-up
 
-`--fibers` puts each sleeping proc's wake-ups on a Tracy row of its own, named
-after the proc, instead of leaving them among everything else that ran between
-naps. It is off by default.
+A sleeping proc waking up shows as a run of ` [resumed]` zones back to back
+under `server_tick`, and the **last** of them is the proc that slept. BYOND
+parks a sleeper's callers along with it, restarts the outermost one, and that
+one replays its callee before doing anything else (`vm/sleep_and_suspend.md`
+Part 2). The outermost is usually a `waitfor = 0` wrapper such as `InvokeAsync`
+or `StartProcessing`, because that is where the parked chain stops.
 
-It is worked out here rather than recorded, so a capture already on disk gets it
-with no re-record: a resumed zone with nothing but engine zones open above it is
-the scheduler waking a proc, because BYOND unwinds the C stack when a proc
-sleeps. That same test keeps the two lookalikes off the rows - an inner frame of
-the same wake-up has the root open above it, and dmeow handing a half-run frame
-back always sits inside the JIT zone it bailed from.
-
-One row per proc path, not per sleeping task: BYOND allocates a fresh execution
-context on every suspend, so nothing the recorder can see identifies a task
-across naps, and Tracy costs 64 KiB per row.
-
-The honest limit: a chain's **first** segment is a fresh call, not a resume, so
-it stays on `Main`. Only the wake-ups after each sleep land on the fiber row.
-
-Checked live on 2026-09-18 against the 73.7 MB Oculis capture: with `--fibers`
-on, `tracy-capture` still loads it clean at 6858 frames and 22,584,068 zones,
-the same counts as without it. That matters because one row end Tracy never saw
-a start for fails the whole load rather than one row.
+To see every wake-up of one proc, use Tracy's Find Zone on its ` [resumed]`
+name. rtracy had a `--fibers` flag that gave each one a Tracy row instead; it
+was removed on 2026-09-18. BYOND makes a fresh copy of the frame on every
+sleep, so nothing identifies one task across its naps, and a row per proc name
+is what Find Zone already is.
 
 The v2 reader, for the C byond-tracy's format, was removed on 2026-09-17. It had
 never streamed an event since the `Wire`/`Lookup` refactor - no v2 capture exists
@@ -142,7 +132,6 @@ Optional arguments
 | -s skip | Skip desired amount of frames from snapshot begin |
 | -l limit | Limit desired amount of frames to be streamed |
 | -r dir | Checkout the capture's `.dm` paths are relative to |
-| --fibers | Put each sleeping proc's wake-ups on a row of its own |
 
 For example if you want to stream 30 minutes of data after 10 minutes from start (assuming you snapshot written at 10 frames per second) run ./rtracy you_file.utracy -s 6000 -l 18000
 

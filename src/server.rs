@@ -12,14 +12,13 @@ use lz4::block::compress;
 
 use crate::{
 	structs::{
-		BINCODE_CONFIG, HandshakeStatus, NetworkFiberEnter, NetworkFiberLeave, NetworkFrameMark,
-		NetworkHeader, NetworkMessageColor, NetworkMessageSourceLocation, NetworkMessageString,
-		NetworkPlotConfig, NetworkPlotData, NetworkQuery, NetworkSectionEnter, NetworkSectionLeave,
-		NetworkSectionSetup, NetworkSourceCode, NetworkSourceCodeData, NetworkThreadContext,
-		NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd,
-		NetworkZoneEnd16, NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT,
-		PROTOCOL_VERSION, QueryResponseType, ServerQueryType, SingleString, U16SizeString,
-		WriterBox,
+		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader, NetworkMessageColor,
+		NetworkMessageSourceLocation, NetworkMessageString, NetworkPlotConfig, NetworkPlotData,
+		NetworkQuery, NetworkSectionEnter, NetworkSectionLeave, NetworkSectionSetup,
+		NetworkSourceCode, NetworkSourceCodeData, NetworkThreadContext, NetworkZoneBegin,
+		NetworkZoneBegin16, NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16,
+		NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION,
+		QueryResponseType, ServerQueryType, SingleString, U16SizeString, WriterBox,
 	},
 	v3,
 };
@@ -31,10 +30,6 @@ const MAX_SOURCE_BYTES: u64 = 262_144 - 16;
 /// A file name, in pieces of 12 bytes. Real ones are well under this; the cap
 /// only stops a nonsense length from making rtracy reserve a lot of memory.
 const MAX_TRANSFER: usize = 4 * 1024;
-/// Tracy sorts its rows on this and gives an ordinary thread 0
-/// (`NoticeThreadReal`, `TracyWorker.cpp:3563`), so the DM rows land together
-/// after Main and the compile workers.
-const FIBER_GROUP_HINT: i32 = 1;
 
 /// The socket half of a client: buffering, compression, Tracy's delta
 /// timestamps, and the query loop.
@@ -112,7 +107,7 @@ impl Wire<'_> {
 		}
 	}
 
-	/// Plot samples, sections and fibers all take their time as a delta against
+	/// Plot samples and sections both take their time as a delta against
 	/// the same running value zones use (`RefTime( m_refTimeThread, ... )` in
 	/// tracy 0.14), and none of them has a 16- or 32-bit compact form, so the
 	/// delta goes out whole with no protocol offset added back.
@@ -228,18 +223,14 @@ impl Wire<'_> {
 						string: U16SizeString(&name),
 					})?;
 				}
-				// Both name something by the pointer it was announced under, so
-				// they answer out of the same string table a zone name does.
-				ServerQueryType::ServerQueryPlotName | ServerQueryType::ServerQueryFiberName => {
-					let response = match request.query_type {
-						ServerQueryType::ServerQueryPlotName => QueryResponseType::PlotName,
-						_ => QueryResponseType::FiberName,
-					};
+				// A plot is named by the pointer it was announced under, so this
+				// answers out of the same string table a zone name does.
+				ServerQueryType::ServerQueryPlotName => {
 					let name = replay
 						.string(request.pointer)
 						.unwrap_or_else(|| "Unkn".into());
 					self.send_message(NetworkMessageString {
-						query_type: response,
+						query_type: QueryResponseType::PlotName,
 						pointer: request.pointer,
 						string: U16SizeString(&name),
 					})?;
@@ -322,50 +313,6 @@ impl Wire<'_> {
 			sleep(step);
 		}
 		Ok(())
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use std::{fs, path::Path};
-
-	use super::{MAX_SOURCE_BYTES, source_file, under_root};
-
-	/// The file names come out of the capture, and a capture is a file someone
-	/// hands you. None of these may resolve to something outside the root.
-	#[test]
-	fn a_name_that_reaches_outside_the_root_is_refused() {
-		let root = Path::new("C:/checkout");
-		assert_eq!(
-			under_root(root, "code/gas.dm"),
-			Some(root.join("code/gas.dm"))
-		);
-		for name in [
-			"../../secrets.txt",
-			"code/../../secrets.txt",
-			"/etc/passwd",
-			"C:\\Windows\\win.ini",
-		] {
-			assert_eq!(under_root(root, name), None, "{name} resolved");
-		}
-	}
-
-	/// A file over the limit poisons the whole compressed frame it rides in,
-	/// taking unrelated messages with it, so it has to be refused rather than
-	/// sent and hoped for.
-	#[test]
-	fn a_file_at_the_size_limit_is_refused() {
-		let root = std::env::temp_dir().join("rtracy_source_limit");
-		fs::create_dir_all(&root).unwrap();
-		let big = vec![b'x'; MAX_SOURCE_BYTES as usize];
-		fs::write(root.join("big.dm"), &big).unwrap();
-		fs::write(root.join("ok.dm"), &big[..big.len() - 1]).unwrap();
-		assert_eq!(source_file(&root, "big.dm"), None);
-		assert_eq!(
-			source_file(&root, "ok.dm").map(|it| it.len()),
-			Some(big.len() - 1)
-		);
-		assert_eq!(source_file(&root, "missing.dm"), None);
 	}
 }
 
@@ -534,24 +481,6 @@ pub fn handle_client(
 					id,
 				})?;
 			}
-			v3::Out::FiberEnter { ts, fiber, thread } => {
-				let timestamp = wire.delta(ts as i64);
-				wire.send_message(NetworkFiberEnter {
-					query_type: QueryResponseType::FiberEnter,
-					timestamp,
-					fiber,
-					thread,
-					group_hint: FIBER_GROUP_HINT,
-				})?;
-			}
-			v3::Out::FiberLeave { ts, thread } => {
-				let timestamp = wire.delta(ts as i64);
-				wire.send_message(NetworkFiberLeave {
-					query_type: QueryResponseType::FiberLeave,
-					timestamp,
-					thread,
-				})?;
-			}
 		}
 		sent += 1;
 		if sent.is_multiple_of(10000) {
@@ -580,4 +509,48 @@ pub fn handle_client(
 		.shutdown(Shutdown::Both)
 		.map_err(|e| format!("{e}"))?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{fs, path::Path};
+
+	use super::{MAX_SOURCE_BYTES, source_file, under_root};
+
+	/// The file names come out of the capture, and a capture is a file someone
+	/// hands you. None of these may resolve to something outside the root.
+	#[test]
+	fn a_name_that_reaches_outside_the_root_is_refused() {
+		let root = Path::new("C:/checkout");
+		assert_eq!(
+			under_root(root, "code/gas.dm"),
+			Some(root.join("code/gas.dm"))
+		);
+		for name in [
+			"../../secrets.txt",
+			"code/../../secrets.txt",
+			"/etc/passwd",
+			"C:\\Windows\\win.ini",
+		] {
+			assert_eq!(under_root(root, name), None, "{name} resolved");
+		}
+	}
+
+	/// A file over the limit poisons the whole compressed frame it rides in,
+	/// taking unrelated messages with it, so it has to be refused rather than
+	/// sent and hoped for.
+	#[test]
+	fn a_file_at_the_size_limit_is_refused() {
+		let root = std::env::temp_dir().join("rtracy_source_limit");
+		fs::create_dir_all(&root).unwrap();
+		let big = vec![b'x'; MAX_SOURCE_BYTES as usize];
+		fs::write(root.join("big.dm"), &big).unwrap();
+		fs::write(root.join("ok.dm"), &big[..big.len() - 1]).unwrap();
+		assert_eq!(source_file(&root, "big.dm"), None);
+		assert_eq!(
+			source_file(&root, "ok.dm").map(|it| it.len()),
+			Some(big.len() - 1)
+		);
+		assert_eq!(source_file(&root, "missing.dm"), None);
+	}
 }

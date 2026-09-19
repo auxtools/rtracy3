@@ -83,6 +83,10 @@ pub struct SourceLocation {
 
 #[derive(FromPrimitive, ToPrimitive, Copy, Clone, Debug)]
 #[repr(u8)]
+#[expect(
+	clippy::enum_variant_names,
+	reason = "Tracy's own names from TracyProtocol.hpp, kept so they grep against upstream"
+)]
 pub enum HandshakeStatus {
 	HandshakePending,
 	HandshakeWelcome,
@@ -248,25 +252,6 @@ pub struct NetworkSectionLeave {
 	pub id: u32,
 }
 
-/// `QueueFiberEnter`, `TracyQueue.hpp:301`. `fiber` is a pointer Tracy asks
-/// about with `ServerQueryFiberName`, and `group_hint` decides where the row
-/// sorts against the real threads.
-#[derive(Encode, Debug)]
-pub struct NetworkFiberEnter {
-	pub query_type: QueryResponseType,
-	pub timestamp: i64,
-	pub fiber: u64,
-	pub thread: u32,
-	pub group_hint: i32,
-}
-
-#[derive(Encode, Debug)]
-pub struct NetworkFiberLeave {
-	pub query_type: QueryResponseType,
-	pub timestamp: i64,
-	pub thread: u32,
-}
-
 #[derive(Encode, Debug)]
 pub struct NetworkThreadContext {
 	pub query_type: QueryResponseType,
@@ -311,6 +296,10 @@ pub struct NetworkMessageString<'l> {
 }
 
 #[derive(FromPrimitive, ToPrimitive, Debug)]
+#[expect(
+	clippy::enum_variant_names,
+	reason = "Tracy's own names from TracyProtocol.hpp, kept so they grep against upstream"
+)]
 pub enum ServerQueryType {
 	ServerQueryTerminate = 0,
 	ServerQueryString,
