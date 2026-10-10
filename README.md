@@ -87,15 +87,13 @@ Part 2). The outermost is usually a `waitfor = 0` wrapper such as `InvokeAsync`
 or `StartProcessing`, because that is where the parked chain stops.
 
 To see every wake-up of one proc, use Tracy's Find Zone on its ` [resumed]`
-name. rtracy had a `--fibers` flag that gave each one a Tracy row instead; it
-was removed on 2026-09-18. BYOND makes a fresh copy of the frame on every
-sleep, so nothing identifies one task across its naps, and a row per proc name
-is what Find Zone already is.
+name. There is no Tracy row per sleeping task: BYOND makes a fresh copy of the
+frame on every sleep, so nothing identifies one task across its naps, and a row
+per proc name is what Find Zone already is.
 
-The v2 reader, for the C byond-tracy's format, was removed on 2026-09-17. It had
-never streamed an event since the `Wire`/`Lookup` refactor - no v2 capture exists
-here to test it with. `git log` on this crate has it if it is ever wanted again;
-`profiling/byond_tracy_architecture.md` still describes the format itself.
+rtracy reads v3 only. A reader for v2, the C byond-tracy's format, is in this
+crate's `git log` if it is ever wanted; `profiling/byond_tracy_architecture.md`
+describes that format.
 
 The v3 reader has been checked against Tracy 0.14 itself: a capture from a live
 DreamDaemon replays with every zone named, and the per-proc call counts Tracy
