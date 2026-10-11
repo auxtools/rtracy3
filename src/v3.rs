@@ -1,4 +1,4 @@
-//! Reads `.utracy` v3, the format `crates/byond_tracy` writes.
+//! Reads `.utracy` v3, the format `crates/byond-tracy` writes.
 //!
 //! `profiling/utracy_v3.md` in the byond-re repo is the contract. This reader
 //! was written from it rather than from the writer, so a bug on one side cannot
@@ -1259,10 +1259,10 @@ mod tests {
 
 	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, GAME_THREAD, Out};
 
-	/// Matches `crates/byond_tracy/src/fixture.rs`.
+	/// Matches `crates/byond-tracy/src/fixture.rs`.
 	const WORKER: u32 = 2;
 
-	/// Built by `crates/byond_tracy/src/fixture.rs`: three chunks, one gap that
+	/// Built by `crates/byond-tracy/src/fixture.rs`: three chunks, one gap that
 	/// swallowed three ticks, and a zone the stop cut.
 	const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/capture.utracy");
 

@@ -13,7 +13,7 @@ This server allow partial streaming of large snapshots to prevent huge memory us
 
 ## The file it reads
 
-Only `.utracy` **v3**, which is what `crates/byond_tracy` writes: chunked, with
+Only `.utracy` **v3**, which is what `crates/byond-tracy` writes: chunked, with
 the proc table in the body. `profiling/utracy_v3.md` is its spec, and `src/v3.rs`
 reads it. Anything else is rejected at the header with the version it found.
 
@@ -61,7 +61,7 @@ The message log carries dmeow's decisions, pinned to the tick they happened on:
 a proc it refused to compile with the reason, a proc it demoted after too many
 deopts, a compiled proc handing its frame back and why, and a proc the auto-tier
 never tried. The last two would repeat forever, so dmeow says each one once per
-capture and caps the family - see `crates/byond_tracy/README.md` § Messages.
+capture and caps the family - see `crates/byond-tracy/README.md` § Messages.
 They are colored by severity. A capture recorded without dmeow, or with a dmeow
 built without the `tracy` feature, has none.
 
@@ -75,7 +75,7 @@ Both come straight out of the capture. A plot is a number graphed under the
 timeline; a section is a named band drawn above the zones, one row per category.
 A band the capture leaves open at the stop is closed at the stop time, and a
 band whose start is behind `-s` is dropped whole rather than sent as a lone end.
-What writes them: `crates/byond_tracy/README.md` § Plots and § Sections.
+What writes them: `crates/byond-tracy/README.md` § Plots and § Sections.
 
 ## Reading a wake-up
 
