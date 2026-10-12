@@ -38,7 +38,7 @@ struct CliArgs {
 fn main() {
 	let args = CliArgs::parse();
 
-	let (capture, problem) = match v3::Capture::open(PathBuf::from(&args.file)) {
+	let (mut capture, problem) = match v3::Capture::open(PathBuf::from(&args.file)) {
 		Ok(opened) => opened,
 		Err(msg) => {
 			println!("{msg}");
@@ -67,12 +67,29 @@ fn main() {
 		println!("Capture is damaged before the first zone: {problem}");
 	}
 
+	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
+	println!("Adding up each proc's time, which reads the capture through once...");
+	match capture.share_cheapest_locations(skip, limit, v3::LOCATION_BUDGET) {
+		Ok(v3::Shared { locations: 0, .. }) => {}
+		Ok(shared) => println!(
+			"Tracy holds about 32,000 zone names, so the {} that took the least time here share \
+			 an \"other procs\" row in its Statistics window. That is {} zones and {:.3} seconds, \
+			 and each zone still shows its own name on the timeline.",
+			shared.locations,
+			shared.zones,
+			shared.ticks as f64 * capture.header.ns_per_tsc / 1e9
+		),
+		Err(err) => {
+			println!("Could not add up the capture's zones: {err}");
+			return;
+		}
+	}
+
 	let capture = &*Box::leak(Box::new(capture));
 	// leaked alongside the capture, since each client gets its own thread
 	let source_root = args
 		.source_root
 		.map(|root| &*Box::leak(root.into_boxed_path()));
-	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
 	listen(args.port, |stream| {
 		let replay = match capture.replay(skip, limit) {
 			Ok(replay) => replay,

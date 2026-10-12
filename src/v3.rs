@@ -59,6 +59,26 @@ const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
 const TAG_ENGINE: u64 = 3;
 const TAG_GAP_ZONE: u64 = 4;
 const TAG_COMPILE: u64 = 5;
+/// Stands in for the locations [`Capture::share_cheapest_locations`] left out.
+/// Its payload is the tag those zones would have carried, so each kind keeps
+/// its own stand-in, color and Statistics row.
+const TAG_SHARED: u64 = 6;
+
+/// How many locations get a Tracy source location of their own. Tracy 0.14
+/// keeps a zone's source location in 16 bits and hands out 32,765 of them. One
+/// more and tracy-capture stops with "Too many source locations", while the
+/// GUI crashes. The slack is for the stand-ins.
+pub const LOCATION_BUDGET: usize = 32_000;
+
+/// What each tag's stand-in is called, in tag order.
+const SHARED_NAMES: [&str; 6] = [
+	"other procs",
+	"other procs [resumed]",
+	"other procs [jit]",
+	"other engine zones",
+	"capture gaps",
+	"other procs [building]",
+];
 
 const COLOR_INTERPRETED: [u8; 3] = [0xAF, 0x44, 0x44];
 const COLOR_RESUMED: [u8; 3] = [0x44, 0x44, 0xAF];
@@ -76,6 +96,18 @@ const COLOR_ERROR: [u8; 3] = [0xFF, 0x22, 0x22];
 const COLOR_CUT: [u8; 3] = [0x70, 0x70, 0x70];
 /// dmeow building a proc rather than running one.
 const COLOR_COMPILE: [u8; 3] = [0x88, 0x44, 0xAF];
+
+/// What a zone is drawn in until something recolors it.
+fn tag_color(tag: u64) -> [u8; 3] {
+	match tag {
+		0 => COLOR_INTERPRETED,
+		1 => COLOR_RESUMED,
+		TAG_ENGINE => COLOR_ENGINE,
+		TAG_GAP_ZONE => COLOR_GAP,
+		TAG_COMPILE => COLOR_COMPILE,
+		_ => COLOR_JIT,
+	}
+}
 
 /// Appended to a proc's name so the timeline and the Statistics window say what
 /// a zone is without anyone having to remember what its color means. Kind 0 is
@@ -260,9 +292,11 @@ pub enum Out {
 	Color {
 		rgb: [u8; 3],
 	},
-	/// Renames the zone the next [`Out::End`] closes, so its end reason shows
-	/// on the timeline rather than only in its color. The server resolves the
-	/// text with [`Replay::zone_label`].
+	/// Renames the innermost open zone. Ahead of an [`Out::End`] it puts the
+	/// end reason on the timeline rather than only in the color. Right after
+	/// an [`Out::Begin`] on a stand-in location, with reason 0, it gives the
+	/// zone the name the stand-in could not. The server resolves the text with
+	/// [`Replay::zone_label`].
 	Name {
 		location: u64,
 		reason: u8,
@@ -619,6 +653,7 @@ pub struct Catalog {
 	procs: HashMap<u32, Proc>,
 	pub strings: HashMap<u64, String>,
 	engine: [u64; ENGINE_NAMES.len() + 1],
+	shared: [u64; SHARED_NAMES.len()],
 	pub events_chunk_at: u64,
 	pub skip_records: usize,
 	/// The first event's TSC. Tracy subtracts the welcome message's
@@ -699,11 +734,13 @@ impl Catalog {
 		{
 			*slot = intern(&mut strings, name);
 		}
+		let shared = SHARED_NAMES.map(|name| intern(&mut strings, name));
 		Ok((
 			Self {
 				procs,
 				strings,
 				engine,
+				shared,
 				events_chunk_at,
 				skip_records,
 				first_ts,
@@ -730,13 +767,13 @@ impl Catalog {
 					COLOR_ENGINE,
 				)
 			}
+			TAG_SHARED => {
+				// the id comes off the socket, so the payload can be anything
+				let slot = usize::try_from(payload).unwrap_or(usize::MAX);
+				(*self.shared.get(slot)?, 0, 0, tag_color(payload))
+			}
 			tag => {
-				let color = match tag {
-					0 => COLOR_INTERPRETED,
-					1 => COLOR_RESUMED,
-					TAG_COMPILE => COLOR_COMPILE,
-					_ => COLOR_JIT,
-				};
+				let color = tag_color(tag);
 				let proc = self
 					.procs
 					.get(&u32::try_from(payload).unwrap_or(u32::MAX))
@@ -782,6 +819,10 @@ fn location_id(loc_id: u32, kind: u8) -> u64 {
 pub struct Replay<'l> {
 	stream: ChunkStream,
 	catalog: &'l Catalog,
+	/// Locations that go out under their tag's stand-in, with the zone's own
+	/// name sent as a rename. Empty unless the capture holds more locations
+	/// than Tracy does.
+	shared: &'l HashSet<u64>,
 	pending: VecDeque<Out>,
 	/// Zones open per thread, innermost last. Each thread has its own stack in
 	/// Tracy, so a single counter would let one thread's end close another's
@@ -817,10 +858,17 @@ pub struct Replay<'l> {
 }
 
 impl<'l> Replay<'l> {
-	pub fn new(stream: ChunkStream, catalog: &'l Catalog, skip: u64, limit: u64) -> Self {
+	pub fn new(
+		stream: ChunkStream,
+		catalog: &'l Catalog,
+		shared: &'l HashSet<u64>,
+		skip: u64,
+		limit: u64,
+	) -> Self {
 		Self {
 			stream,
 			catalog,
+			shared,
 			pending: VecDeque::new(),
 			open: HashMap::new(),
 			thread: GAME_THREAD,
@@ -877,12 +925,11 @@ impl<'l> Replay<'l> {
 		Some(location)
 	}
 
-	/// The name a zone takes on as it closes: what it is already called, plus
-	/// what happened to it. `None` for a plain return, which keeps its name.
+	/// What a rename calls a zone: its location's name, plus what happened to
+	/// it when it ended some way other than returning.
 	pub fn zone_label(&self, location: u64, reason: u8) -> Option<String> {
-		let suffix = reason_suffix(reason)?;
 		let at = self.source_location(location)?;
-		Some(self.string(at.function)? + suffix)
+		Some(self.string(at.function)? + reason_suffix(reason).unwrap_or(""))
 	}
 
 	/// Gives a location its own suffixed name, once. An interpreted call and an
@@ -941,7 +988,19 @@ impl<'l> Replay<'l> {
 		self.label_kind(location);
 		self.on_thread();
 		self.open.entry(self.thread).or_default().push(location);
-		self.pending.push_back(Out::Begin { ts, location });
+		if !self.shared.contains(&location) {
+			self.pending.push_back(Out::Begin { ts, location });
+			return;
+		}
+		self.pending.push_back(Out::Begin {
+			ts,
+			location: ((location & TAG_MASK) << TAG_BITS) | TAG_SHARED,
+		});
+		// every proc under a stand-in would read as the stand-in otherwise
+		self.pending.push_back(Out::Name {
+			location,
+			reason: 0,
+		});
 	}
 
 	/// The recolor and the rename apply to the zone this closes, so they go out
@@ -1214,11 +1273,19 @@ pub fn network_header(header: &Header, first_ts: u64) -> NetworkHeader {
 	}
 }
 
+/// What [`Capture::share_cheapest_locations`] put under stand-ins.
+pub struct Shared {
+	pub locations: usize,
+	pub zones: u64,
+	pub ticks: u64,
+}
+
 /// Everything a client needs, read once at startup.
 pub struct Capture {
 	pub path: PathBuf,
 	pub header: Header,
 	pub catalog: Catalog,
+	shared: HashSet<u64>,
 }
 
 impl Capture {
@@ -1235,9 +1302,65 @@ impl Capture {
 				path,
 				header,
 				catalog,
+				shared: HashSet::new(),
 			},
 			problem,
 		))
+	}
+
+	/// Picks which locations go without a Tracy source location of their own
+	/// when the window holds more than `budget`: the ones whose zones add up to
+	/// the least time, so what the Statistics window loses is what mattered
+	/// least to it.
+	///
+	/// Adding them up means reading the whole window before anyone can
+	/// connect. Two cheaper rules were measured on a 97-minute round with
+	/// 50,316 locations, and both lose more. Handing locations out in the
+	/// order they show up left 28 million zones under a stand-in, some from
+	/// procs called 2.4 million times. Keeping the most-called put nearly every
+	/// proc dmeow built under one, since a proc is built once or twice: 505
+	/// seconds' worth. This rule left 2.3 seconds.
+	pub fn share_cheapest_locations(
+		&mut self,
+		skip: u64,
+		limit: u64,
+		budget: usize,
+	) -> io::Result<Shared> {
+		// location to the ticks spent inside its zones and how many there were
+		let mut used: HashMap<u64, (u64, u64)> = HashMap::new();
+		let mut open: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+		let mut thread = GAME_THREAD;
+		for out in self.replay(skip, limit)? {
+			match out {
+				Out::Thread { id } => thread = id,
+				Out::Begin { ts, location } => open.entry(thread).or_default().push((location, ts)),
+				Out::End { ts } => {
+					if let Some((location, began)) = open.entry(thread).or_default().pop() {
+						let (ticks, zones) = used.entry(location).or_default();
+						*ticks += ts.saturating_sub(began);
+						*zones += 1;
+					}
+				}
+				_ => {}
+			}
+		}
+		// zones the capture never closed are sent too
+		for (location, _) in open.into_values().flatten() {
+			used.entry(location).or_default().1 += 1;
+		}
+		let mut ranked: Vec<(u64, u64, u64)> = used
+			.into_iter()
+			.map(|(location, (ticks, zones))| (ticks, zones, location))
+			.collect();
+		// most time first. the id settles a tie, so two runs pick the same ones
+		ranked.sort_unstable_by(|a, b| b.cmp(a));
+		let cheapest = ranked.get(budget..).unwrap_or_default();
+		self.shared = cheapest.iter().map(|(.., location)| *location).collect();
+		Ok(Shared {
+			locations: cheapest.len(),
+			zones: cheapest.iter().map(|(_, zones, _)| zones).sum(),
+			ticks: cheapest.iter().map(|(ticks, ..)| ticks).sum(),
+		})
 	}
 
 	/// A fresh stream positioned at the first record that is not a catalog
@@ -1247,7 +1370,13 @@ impl Capture {
 		for _ in 0..self.catalog.skip_records {
 			stream.next();
 		}
-		Ok(Replay::new(stream, &self.catalog, skip, limit))
+		Ok(Replay::new(
+			stream,
+			&self.catalog,
+			&self.shared,
+			skip,
+			limit,
+		))
 	}
 }
 
@@ -1255,7 +1384,7 @@ impl Capture {
 mod tests {
 	use std::{fs, path::PathBuf};
 
-	use std::collections::HashMap;
+	use std::collections::{HashMap, HashSet};
 
 	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, GAME_THREAD, Out};
 
@@ -1467,6 +1596,75 @@ mod tests {
 		assert_ne!(jit, resumed, "both kinds share one name pointer");
 		assert_eq!(jit_name, "/datum/controller/proc/fire [jit]");
 		assert_eq!(resumed_name, "/datum/controller/proc/fire [resumed]");
+	}
+
+	/// Tracy holds about 32,000 source locations and a real round has more, so
+	/// the ones that took the least time go out under a stand-in. A zone under
+	/// one has to keep its own name, or it reads as "other procs" on the
+	/// timeline.
+	#[test]
+	fn a_location_past_the_budget_keeps_its_name_under_a_stand_in() {
+		const BUDGET: usize = 3;
+		// each zone as the location it was sent under and the name Tracy shows
+		let zones = |capture: &Capture| -> Vec<(u64, String)> {
+			let mut replay = capture.replay(0, u64::MAX).unwrap();
+			let out: Vec<Out> = replay.by_ref().collect();
+			assert_balanced(&out);
+			out.iter()
+				.enumerate()
+				.filter_map(|(at, item)| {
+					let Out::Begin { location: sent, .. } = *item else {
+						return None;
+					};
+					let name = match out.get(at + 1) {
+						Some(&Out::Name {
+							location,
+							reason: 0,
+						}) => replay.zone_label(location, 0).unwrap(),
+						_ => {
+							let at = replay.source_location(sent).unwrap();
+							replay.string(at.function).unwrap()
+						}
+					};
+					Some((sent, name))
+				})
+				.collect()
+		};
+		let stood_in = |location: u64| location & super::TAG_MASK == super::TAG_SHARED;
+
+		let mut capture = capture(FIXTURE, "rtracy_v3_shared.utracy");
+		let plain = zones(&capture);
+		let shared = capture
+			.share_cheapest_locations(0, u64::MAX, BUDGET)
+			.unwrap();
+		let sent = zones(&capture);
+
+		let locations: HashSet<u64> = plain.iter().map(|(location, _)| *location).collect();
+		assert_eq!(shared.locations, locations.len() - BUDGET);
+		let under_stand_ins = sent.iter().filter(|(location, _)| stood_in(*location));
+		assert_eq!(under_stand_ins.count() as u64, shared.zones);
+
+		let names = |zones: &[(u64, String)]| -> Vec<String> {
+			zones.iter().map(|(_, name)| name.clone()).collect()
+		};
+		assert_eq!(names(&sent), names(&plain));
+
+		// What keeps a location of its own is time, not how often it ran: the
+		// gap is 4000 counter ticks, the four server ticks 3700 between them,
+		// and the build the stop cut 1300 in its one zone. Going by zone count
+		// would drop that build for a proc that ran twice for 700.
+		let mut kept: Vec<&str> = sent
+			.iter()
+			.filter(|(location, _)| !stood_in(*location))
+			.map(|(_, name)| name.as_str())
+			.collect();
+		kept.sort_unstable();
+		kept.dedup();
+		assert_eq!(kept, [
+			"/datum/gas_mixture/proc/react [building]",
+			"capture gap: 11 events and 3 ticks thrown away",
+			"server_tick",
+		]);
 	}
 
 	/// Every zone in the replay, as the thread it was sent under and the name
