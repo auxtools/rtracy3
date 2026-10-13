@@ -15,8 +15,9 @@ use crate::{
 		BINCODE_CONFIG, HandshakeStatus, NetworkFrameMark, NetworkHeader, NetworkMessageColor,
 		NetworkMessageSourceLocation, NetworkMessageString, NetworkPlotConfig, NetworkPlotData,
 		NetworkQuery, NetworkSectionEnter, NetworkSectionLeave, NetworkSectionSetup,
-		NetworkSourceCode, NetworkSourceCodeData, NetworkThreadContext, NetworkZoneBegin,
-		NetworkZoneBegin16, NetworkZoneBegin32, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16,
+		NetworkSourceCode, NetworkSourceCodeData, NetworkSourceLocationPayload,
+		NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32,
+		NetworkZoneBeginAlloc, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16,
 		NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION,
 		QueryResponseType, ServerQueryType, SingleString, U16SizeString, WriterBox,
 	},
@@ -105,6 +106,34 @@ impl Wire<'_> {
 				source_location,
 			}),
 		}
+	}
+
+	/// A zone whose location Tracy gets by value, in a payload sent ahead of
+	/// the begin, instead of asking for it. Tracy files these in a list
+	/// apart from the static source locations, so they do not count against
+	/// that limit.
+	fn send_alloc_zone_begin(
+		&mut self,
+		replay: &v3::Replay<'_>,
+		timestamp: i64,
+		location: u64,
+	) -> Result<(), String> {
+		let at = replay.source_location(location).ok_or_else(|| {
+			format!("zone location {location} has no source location to send as a payload")
+		})?;
+		let function = replay.string(at.function).unwrap_or_default();
+		let file = replay.string(at.file).unwrap_or_default();
+		self.send_message(NetworkSourceLocationPayload {
+			color: [at.color_r, at.color_g, at.color_b],
+			line: at.line,
+			function: &function,
+			file: &file,
+		})?;
+		let timestamp = self.delta(timestamp);
+		self.send_message(NetworkZoneBeginAlloc {
+			query_type: QueryResponseType::ZoneBeginAllocSrcLoc,
+			timestamp,
+		})
 	}
 
 	/// Plot samples and sections both take their time as a delta against
@@ -385,7 +414,16 @@ pub fn handle_client(
 	let mut sent: u64 = 0;
 	while let Some(out) = replay.next() {
 		match out {
-			v3::Out::Begin { ts, location } => wire.send_zone_begin(ts as i64, location)?,
+			v3::Out::Begin {
+				ts,
+				location,
+				alloc: false,
+			} => wire.send_zone_begin(ts as i64, location)?,
+			v3::Out::Begin {
+				ts,
+				location,
+				alloc: true,
+			} => wire.send_alloc_zone_begin(&replay, ts as i64, location)?,
 			v3::Out::End { ts } => wire.send_zone_end(ts as i64)?,
 			v3::Out::Color { rgb } => wire.send_message(NetworkZoneColor {
 				query_type: QueryResponseType::ZoneColor,

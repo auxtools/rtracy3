@@ -45,28 +45,39 @@ the split useless. Now the rows say which is which.
 ## More zone names than Tracy holds
 
 Tracy 0.14 keeps a zone's source location in 16 bits, so one trace holds about
-32,765 of them. rtracy uses one per (proc, kind) pair, and a full round has more:
-a 97-minute capture of a live round has 50,316. One past the limit and
-`tracy-capture` stops with "Too many source locations", while the GUI crashes.
+32,765 static ones, and about as many allocated ones in a separate list. rtracy
+uses one per (proc, kind) pair, and a full round has more than the first list
+holds: a 97-minute capture of a live round has 50,316. One past a list's limit
+and `tracy-capture` stops with "Too many source locations", while the GUI
+crashes.
 
 So before it listens, rtracy reads the part of the capture it is going to replay
 once and adds up the time spent in each location's zones. The 32,000 that took
-the most keep a source location of their own. The rest go out under a stand-in,
-one per kind (`other procs`, `other procs [jit]`, `other procs [resumed]`,
-`other procs [building]`), and each of their zones is renamed to what it really
-is, so the timeline reads the same either way.
+the most get a static source location. The next 32,000 get an allocated one:
+Tracy gets its file, line and name in a small message ahead of each of its
+zones, and gives it a Statistics row like any other. Only what is left after
+that goes out under a stand-in, one per kind (`other procs`,
+`other procs [jit]`, `other procs [resumed]`, `other procs [building]`), and
+each of those zones is renamed to what it really is, so the timeline reads the
+same in all three cases. Capture gaps always share one `capture gaps` stand-in,
+since each gap's text is its own.
 
-What changes for a proc under a stand-in:
+What changes for a proc under a stand-in, which takes more than about 64,000
+locations:
 
 - The Statistics window has no row for it, only the stand-in's.
 - Find Zone finds it under the stand-in's name, with "Group by: Zone name"
   splitting the procs back out.
 - Clicking its zone opens no source.
 
-On that capture the stand-ins hold 767,892 of 719 million zones and 2.3 of its
-5,841 seconds, and no location under one adds up to more than 0.71 ms. Reading
-its 3.4 GB through took 122 seconds, during which rtracy says what it is doing
-and accepts no connection.
+A 30,000-tick window of that capture (`-l 30000`) has 39,838 locations. It
+replays into `tracy-capture` with every one named and no stand-in, and
+`tracy-csvexport` lists 39,838 rows for it.
+
+Reading the 3.4 GB capture through takes 63 seconds on this machine, during
+which rtracy says what it is doing and accepts no connection. Reading it is a
+second thread decompressing ahead of the one that adds things up, and a fast
+hash for the per-location totals.
 
 It goes by time rather than by how often a proc ran because dmeow builds a proc
 once or twice. Keeping the most-called put nearly every build under a stand-in,

@@ -14,7 +14,11 @@ use std::{
 	hash::{DefaultHasher, Hash, Hasher},
 	io::{self, BufReader, Read, Seek, SeekFrom},
 	path::{Path, PathBuf},
+	sync::mpsc::{self, Receiver},
+	thread,
 };
+
+use rustc_hash::FxHashMap;
 
 use crate::structs::{NetworkHeader, SourceLocation};
 
@@ -59,16 +63,35 @@ const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
 const TAG_ENGINE: u64 = 3;
 const TAG_GAP_ZONE: u64 = 4;
 const TAG_COMPILE: u64 = 5;
-/// Stands in for the locations [`Capture::share_cheapest_locations`] left out.
-/// Its payload is the tag those zones would have carried, so each kind keeps
-/// its own stand-in, color and Statistics row.
+/// Stands in for the locations [`Capture::share_cheapest_locations`] left out,
+/// and for every capture gap. Its payload is the tag those zones would have
+/// carried, so each kind keeps its own stand-in, color and Statistics row.
 const TAG_SHARED: u64 = 6;
 
-/// How many locations get a Tracy source location of their own. Tracy 0.14
-/// keeps a zone's source location in 16 bits and hands out 32,765 of them. One
+/// How many locations get a static Tracy source location. Tracy 0.14 keeps a
+/// zone's source location in 16 bits and hands out 32,765 static ones. One
 /// more and tracy-capture stops with "Too many source locations", while the
 /// GUI crashes. The slack is for the stand-ins.
 pub const LOCATION_BUDGET: usize = 32_000;
+
+/// How many more get an allocated one, which Tracy counts in a separate list of
+/// the same size. An allocated location costs a payload message before each of
+/// its zones, so the ones that matter most keep the static kind.
+pub const PAYLOAD_BUDGET: usize = 32_000;
+
+/// Where a location's zones go when the capture holds more locations than
+/// [`LOCATION_BUDGET`]. A location with no entry keeps a static one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+	Allocated,
+	StandIn,
+}
+
+/// The id a zone is sent under when its location has none of its own: one per
+/// tag, named by [`SHARED_NAMES`].
+fn stand_in(location: u64) -> u64 {
+	((location & TAG_MASK) << TAG_BITS) | TAG_SHARED
+}
 
 /// What each tag's stand-in is called, in tag order.
 const SHARED_NAMES: [&str; 6] = [
@@ -281,9 +304,12 @@ impl Record {
 /// server never has to know what a gap is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Out {
+	/// `alloc` is a location Tracy gets as a payload sent ahead of the zone
+	/// rather than as a source location it asks about.
 	Begin {
 		ts: u64,
 		location: u64,
+		alloc: bool,
 	},
 	End {
 		ts: u64,
@@ -524,13 +550,14 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 /// first chunk it cannot read in full, which is what a capture cut short by a
 /// crash looks like.
 pub struct ChunkStream {
-	file: BufReader<File>,
+	/// Chunks arrive already decompressed from a thread that reads ahead, so
+	/// the walk never waits on zstd.
+	chunks: Receiver<Fetched>,
 	raw: Vec<u8>,
 	at: usize,
 	/// Carried between records of the current chunk, and reset by `fill`.
 	last_ts: u64,
 	finished: bool,
-	next_chunk_at: u64,
 	/// Where the chunk currently being handed out starts, and how many of its
 	/// records have come out. Together they are a resume point.
 	pub chunk_start: u64,
@@ -539,17 +566,50 @@ pub struct ChunkStream {
 	pub problem: Option<String>,
 }
 
+enum Fetched {
+	Chunk {
+		start: u64,
+		raw: Vec<u8>,
+	},
+	/// Carries the problem, if the end was not a clean one.
+	End(Option<String>),
+}
+
+/// How many decompressed chunks the read-ahead thread may hold. Each is about
+/// 1 MiB.
+const READ_AHEAD: usize = 4;
+
 impl ChunkStream {
 	pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
 		let mut file = BufReader::new(File::open(path)?);
 		file.seek(SeekFrom::Start(offset))?;
+		let (sender, chunks) = mpsc::sync_channel(READ_AHEAD);
+		// The thread ends when a send fails, which is what dropping this stream
+		// before the end of the file does.
+		thread::spawn(move || {
+			let mut start = offset;
+			loop {
+				let fetched = match read_chunk(&mut file) {
+					Ok(Some((raw, size))) => {
+						let chunk = Fetched::Chunk { start, raw };
+						start += size;
+						chunk
+					}
+					Ok(None) => Fetched::End(None),
+					Err(problem) => Fetched::End(Some(problem)),
+				};
+				let last = matches!(fetched, Fetched::End(_));
+				if sender.send(fetched).is_err() || last {
+					return;
+				}
+			}
+		});
 		Ok(Self {
-			file,
+			chunks,
 			raw: Vec::new(),
 			at: 0,
 			last_ts: 0,
 			finished: false,
-			next_chunk_at: offset,
 			chunk_start: offset,
 			index_in_chunk: 0,
 			problem: None,
@@ -567,34 +627,38 @@ impl ChunkStream {
 		if self.finished {
 			return false;
 		}
-		self.chunk_start = self.next_chunk_at;
-		let mut lengths = [0u8; 8];
-		match read_fully(&mut self.file, &mut lengths) {
-			Ok(true) => {}
-			Ok(false) => return self.stop(None),
-			Err(err) => return self.stop(Some(format!("read failed: {err}"))),
-		}
-		let compressed_len = u32::from_le_bytes(lengths[0..4].try_into().unwrap()) as usize;
-		let raw_len = u32::from_le_bytes(lengths[4..8].try_into().unwrap()) as usize;
-		let mut compressed = vec![0u8; compressed_len];
-		match read_fully(&mut self.file, &mut compressed) {
-			Ok(true) => {}
-			// the writer was still mid-chunk when the process died
-			Ok(false) => return self.stop(None),
-			Err(err) => return self.stop(Some(format!("read failed: {err}"))),
-		}
-		match zstd::bulk::decompress(&compressed, raw_len) {
-			Ok(raw) => {
-				self.next_chunk_at += 8 + compressed_len as u64;
+		match self.chunks.recv() {
+			Ok(Fetched::Chunk { start, raw }) => {
+				self.chunk_start = start;
 				self.raw = raw;
 				self.at = 0;
 				self.last_ts = 0;
 				self.index_in_chunk = 0;
 				true
 			}
-			Err(err) => self.stop(Some(format!("a chunk would not decompress: {err}"))),
+			Ok(Fetched::End(problem)) => self.stop(problem),
+			Err(_) => self.stop(Some("the chunk reader stopped early".to_owned())),
 		}
 	}
+}
+
+/// The next chunk's records and how many bytes it took in the file. `None` when
+/// the file ends where a chunk would start, or inside one: the writer was still
+/// mid-chunk when the process died.
+fn read_chunk(file: &mut BufReader<File>) -> Result<Option<(Vec<u8>, u64)>, String> {
+	let mut lengths = [0u8; 8];
+	if !read_fully(file, &mut lengths).map_err(|err| format!("read failed: {err}"))? {
+		return Ok(None);
+	}
+	let compressed_len = u32::from_le_bytes(lengths[0..4].try_into().unwrap()) as usize;
+	let raw_len = u32::from_le_bytes(lengths[4..8].try_into().unwrap()) as usize;
+	let mut compressed = vec![0u8; compressed_len];
+	if !read_fully(file, &mut compressed).map_err(|err| format!("read failed: {err}"))? {
+		return Ok(None);
+	}
+	let raw = zstd::bulk::decompress(&compressed, raw_len)
+		.map_err(|err| format!("a chunk would not decompress: {err}"))?;
+	Ok(Some((raw, 8 + compressed_len as u64)))
 }
 
 impl Iterator for ChunkStream {
@@ -819,15 +883,15 @@ fn location_id(loc_id: u32, kind: u8) -> u64 {
 pub struct Replay<'l> {
 	stream: ChunkStream,
 	catalog: &'l Catalog,
-	/// Locations that go out under their tag's stand-in, with the zone's own
-	/// name sent as a rename. Empty unless the capture holds more locations
-	/// than Tracy does.
-	shared: &'l HashSet<u64>,
+	/// Locations that do not get a static one. A stand-in zone has its own name
+	/// sent as a rename. Empty unless the capture holds more locations than
+	/// Tracy has static ones.
+	shared: &'l FxHashMap<u64, Placement>,
 	pending: VecDeque<Out>,
 	/// Zones open per thread, innermost last. Each thread has its own stack in
 	/// Tracy, so a single counter would let one thread's end close another's
 	/// zone. It holds location ids, which a closing rename needs for its text.
-	open: HashMap<u32, Vec<u64>>,
+	open: FxHashMap<u32, Vec<u64>>,
 	/// Whose records the file is on, and whose Tracy has been told about. The
 	/// two differ while records ahead of the skip point are being walked.
 	thread: u32,
@@ -844,7 +908,7 @@ pub struct Replay<'l> {
 	/// Filled the first time a tagged location shows up, since a real proc
 	/// table runs to six figures and most procs never run as more than one
 	/// kind.
-	functions: HashMap<u64, u64>,
+	functions: FxHashMap<u64, u64>,
 	/// A plot's file-local id to the string pointer Tracy knows it by.
 	plot_names: HashMap<u16, u64>,
 	/// Sections whose Enter has gone out. A Leave for anything else must not be
@@ -861,7 +925,7 @@ impl<'l> Replay<'l> {
 	pub fn new(
 		stream: ChunkStream,
 		catalog: &'l Catalog,
-		shared: &'l HashSet<u64>,
+		shared: &'l FxHashMap<u64, Placement>,
 		skip: u64,
 		limit: u64,
 	) -> Self {
@@ -870,7 +934,7 @@ impl<'l> Replay<'l> {
 			catalog,
 			shared,
 			pending: VecDeque::new(),
-			open: HashMap::new(),
+			open: FxHashMap::default(),
 			thread: GAME_THREAD,
 			sent_thread: GAME_THREAD,
 			thread_names: HashMap::new(),
@@ -879,7 +943,7 @@ impl<'l> Replay<'l> {
 			last_frame: skip.saturating_add(limit),
 			gap_locations: HashMap::new(),
 			strings: HashMap::new(),
-			functions: HashMap::new(),
+			functions: FxHashMap::default(),
 			plot_names: HashMap::new(),
 			open_sections: HashSet::new(),
 			gaps: 0,
@@ -957,8 +1021,15 @@ impl<'l> Replay<'l> {
 	/// Puts a string in this replay's own table and hands back the pointer
 	/// Tracy will ask for it by.
 	fn intern(&mut self, text: String) -> u64 {
+		// a slot holding this same text is the answer, or every repeat of a
+		// message would walk one slot further than the last and store a copy
 		let pointer = free_slot(&text, |at| {
-			self.catalog.strings.contains_key(&at) || self.strings.contains_key(&at)
+			let held = self
+				.catalog
+				.strings
+				.get(&at)
+				.or_else(|| self.strings.get(&at));
+			held.is_some_and(|held| *held != text)
 		});
 		self.strings.insert(pointer, text);
 		pointer
@@ -988,19 +1059,31 @@ impl<'l> Replay<'l> {
 		self.label_kind(location);
 		self.on_thread();
 		self.open.entry(self.thread).or_default().push(location);
-		if !self.shared.contains(&location) {
-			self.pending.push_back(Out::Begin { ts, location });
-			return;
+		// a gap's text is unique to it, so it never earns a location of its own
+		let placement = match location & TAG_MASK {
+			TAG_GAP_ZONE => Some(Placement::StandIn),
+			_ => self.shared.get(&location).copied(),
+		};
+		match placement {
+			None | Some(Placement::Allocated) => self.pending.push_back(Out::Begin {
+				ts,
+				location,
+				alloc: placement.is_some(),
+			}),
+			Some(Placement::StandIn) => {
+				self.pending.push_back(Out::Begin {
+					ts,
+					location: stand_in(location),
+					alloc: false,
+				});
+				// every proc under a stand-in would read as the stand-in
+				// otherwise
+				self.pending.push_back(Out::Name {
+					location,
+					reason: 0,
+				});
+			}
 		}
-		self.pending.push_back(Out::Begin {
-			ts,
-			location: ((location & TAG_MASK) << TAG_BITS) | TAG_SHARED,
-		});
-		// every proc under a stand-in would read as the stand-in otherwise
-		self.pending.push_back(Out::Name {
-			location,
-			reason: 0,
-		});
 	}
 
 	/// The recolor and the rename apply to the zone this closes, so they go out
@@ -1273,8 +1356,11 @@ pub fn network_header(header: &Header, first_ts: u64) -> NetworkHeader {
 	}
 }
 
-/// What [`Capture::share_cheapest_locations`] put under stand-ins.
+/// What [`Capture::share_cheapest_locations`] did with the locations past the
+/// static budget. `locations`, `zones` and `ticks` count the ones under
+/// stand-ins, which lose their Statistics row.
 pub struct Shared {
+	pub allocated: usize,
 	pub locations: usize,
 	pub zones: u64,
 	pub ticks: u64,
@@ -1285,7 +1371,7 @@ pub struct Capture {
 	pub path: PathBuf,
 	pub header: Header,
 	pub catalog: Catalog,
-	shared: HashSet<u64>,
+	shared: FxHashMap<u64, Placement>,
 }
 
 impl Capture {
@@ -1302,16 +1388,18 @@ impl Capture {
 				path,
 				header,
 				catalog,
-				shared: HashSet::new(),
+				shared: FxHashMap::default(),
 			},
 			problem,
 		))
 	}
 
-	/// Picks which locations go without a Tracy source location of their own
-	/// when the window holds more than `budget`: the ones whose zones add up to
-	/// the least time, so what the Statistics window loses is what mattered
-	/// least to it.
+	/// Picks which locations go without a static Tracy source location when the
+	/// window holds more than `static_budget`. The `payload_budget` after them
+	/// get an allocated one, which Tracy counts separately, and only what is
+	/// left goes under a stand-in. Time decides the order: the locations whose
+	/// zones add up to the least are the ones that lose most, so what the
+	/// Statistics window loses is what mattered least to it.
 	///
 	/// Adding them up means reading the whole window before anyone can
 	/// connect. Two cheaper rules were measured on a 97-minute round with
@@ -1324,16 +1412,19 @@ impl Capture {
 		&mut self,
 		skip: u64,
 		limit: u64,
-		budget: usize,
+		static_budget: usize,
+		payload_budget: usize,
 	) -> io::Result<Shared> {
 		// location to the ticks spent inside its zones and how many there were
-		let mut used: HashMap<u64, (u64, u64)> = HashMap::new();
-		let mut open: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+		let mut used: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
+		let mut open: FxHashMap<u32, Vec<(u64, u64)>> = FxHashMap::default();
 		let mut thread = GAME_THREAD;
 		for out in self.replay(skip, limit)? {
 			match out {
 				Out::Thread { id } => thread = id,
-				Out::Begin { ts, location } => open.entry(thread).or_default().push((location, ts)),
+				Out::Begin { ts, location, .. } => {
+					open.entry(thread).or_default().push((location, ts))
+				}
 				Out::End { ts } => {
 					if let Some((location, began)) = open.entry(thread).or_default().pop() {
 						let (ticks, zones) = used.entry(location).or_default();
@@ -1348,18 +1439,30 @@ impl Capture {
 		for (location, _) in open.into_values().flatten() {
 			used.entry(location).or_default().1 += 1;
 		}
+		// gaps already go out under their stand-in, which has nothing to rank
+		used.retain(|location, _| location & TAG_MASK != TAG_SHARED);
 		let mut ranked: Vec<(u64, u64, u64)> = used
 			.into_iter()
 			.map(|(location, (ticks, zones))| (ticks, zones, location))
 			.collect();
 		// most time first. the id settles a tie, so two runs pick the same ones
 		ranked.sort_unstable_by(|a, b| b.cmp(a));
-		let cheapest = ranked.get(budget..).unwrap_or_default();
-		self.shared = cheapest.iter().map(|(.., location)| *location).collect();
+		let past_static = ranked.get(static_budget..).unwrap_or_default();
+		let (allocated, stood_in) = past_static.split_at(payload_budget.min(past_static.len()));
+		self.shared = allocated
+			.iter()
+			.map(|(.., location)| (*location, Placement::Allocated))
+			.chain(
+				stood_in
+					.iter()
+					.map(|(.., location)| (*location, Placement::StandIn)),
+			)
+			.collect();
 		Ok(Shared {
-			locations: cheapest.len(),
-			zones: cheapest.iter().map(|(_, zones, _)| zones).sum(),
-			ticks: cheapest.iter().map(|(ticks, ..)| ticks).sum(),
+			allocated: allocated.len(),
+			locations: stood_in.len(),
+			zones: stood_in.iter().map(|(_, zones, _)| zones).sum(),
+			ticks: stood_in.iter().map(|(ticks, ..)| ticks).sum(),
 		})
 	}
 
@@ -1497,13 +1600,19 @@ mod tests {
 				*item
 					== Out::Begin {
 						ts: 4_000,
-						location: gap_id,
+						location: super::stand_in(gap_id),
+						alloc: false,
 					}
 			})
 			.expect("no gap zone");
 		// the tick that was open when the ring filled gets closed first
 		assert_eq!(out[gap_at - 1], Out::End { ts: 4_000 });
-		assert_eq!(out[gap_at + 1], Out::End { ts: 8_000 });
+		// a gap goes out under the shared "capture gaps" row, named by a rename
+		assert_eq!(out[gap_at + 1], Out::Name {
+			location: gap_id,
+			reason: 0
+		});
+		assert_eq!(out[gap_at + 2], Out::End { ts: 8_000 });
 		let location = replay.gap_location(gap_id).unwrap();
 		assert_eq!(
 			replay.gap_string(location.function),
@@ -1534,11 +1643,13 @@ mod tests {
 		]);
 
 		// exactly the zones above: a normal return keeps the name it began
-		// with, so every label here is a zone that ended some other way
+		// with, so every label here is a zone that ended some other way. A
+		// reason of 0 is the other kind of rename, the one a stand-in zone gets
+		// when it begins.
 		let names: Vec<String> = out
 			.iter()
 			.filter_map(|item| match *item {
-				Out::Name { location, reason } => {
+				Out::Name { location, reason } if reason != 0 => {
 					Some(replay.zone_label(location, reason).unwrap())
 				}
 				_ => None,
@@ -1554,7 +1665,7 @@ mod tests {
 		// both apply to whatever zone the end after them closes, so a rename
 		// that drifted away from its end would land on the wrong zone
 		for (at, item) in out.iter().enumerate() {
-			if matches!(item, Out::Name { .. }) {
+			if matches!(item, Out::Name { reason, .. } if *reason != 0) {
 				assert!(matches!(out[at - 1], Out::Color { .. }), "{at}");
 				assert!(matches!(out[at + 1], Out::End { .. }), "{at}");
 			}
@@ -1598,22 +1709,30 @@ mod tests {
 		assert_eq!(resumed_name, "/datum/controller/proc/fire [resumed]");
 	}
 
-	/// Tracy holds about 32,000 source locations and a real round has more, so
-	/// the ones that took the least time go out under a stand-in. A zone under
-	/// one has to keep its own name, or it reads as "other procs" on the
+	/// Tracy holds about 32,000 static source locations and as many allocated
+	/// ones, and a real round can have more than both, so the ones that took
+	/// the least time go out under a stand-in. A zone in either of the lower
+	/// tiers has to keep its own name, or it reads as "other procs" on the
 	/// timeline.
 	#[test]
-	fn a_location_past_the_budget_keeps_its_name_under_a_stand_in() {
-		const BUDGET: usize = 3;
-		// each zone as the location it was sent under and the name Tracy shows
-		let zones = |capture: &Capture| -> Vec<(u64, String)> {
+	fn a_location_past_the_budget_keeps_its_name_in_the_lower_tiers() {
+		const STATIC: usize = 3;
+		const PAYLOAD: usize = 1;
+		// each zone as the location it was sent under, whether it went out as
+		// an allocated one, and the name Tracy shows
+		let zones = |capture: &Capture| -> Vec<(u64, bool, String)> {
 			let mut replay = capture.replay(0, u64::MAX).unwrap();
 			let out: Vec<Out> = replay.by_ref().collect();
 			assert_balanced(&out);
 			out.iter()
 				.enumerate()
 				.filter_map(|(at, item)| {
-					let Out::Begin { location: sent, .. } = *item else {
+					let Out::Begin {
+						location: sent,
+						alloc,
+						..
+					} = *item
+					else {
 						return None;
 					};
 					let name = match out.get(at + 1) {
@@ -1626,7 +1745,7 @@ mod tests {
 							replay.string(at.function).unwrap()
 						}
 					};
-					Some((sent, name))
+					Some((sent, alloc, name))
 				})
 				.collect()
 		};
@@ -1634,37 +1753,78 @@ mod tests {
 
 		let mut capture = capture(FIXTURE, "rtracy_v3_shared.utracy");
 		let plain = zones(&capture);
+		assert!(plain.iter().all(|(_, alloc, _)| !alloc));
 		let shared = capture
-			.share_cheapest_locations(0, u64::MAX, BUDGET)
+			.share_cheapest_locations(0, u64::MAX, STATIC, PAYLOAD)
 			.unwrap();
 		let sent = zones(&capture);
 
-		let locations: HashSet<u64> = plain.iter().map(|(location, _)| *location).collect();
-		assert_eq!(shared.locations, locations.len() - BUDGET);
-		let under_stand_ins = sent.iter().filter(|(location, _)| stood_in(*location));
+		// A gap is under its stand-in either way, and has no location to rank.
+		let gap = |name: &str| name.starts_with("capture gap");
+		let locations: HashSet<u64> = plain
+			.iter()
+			.filter(|(_, _, name)| !gap(name))
+			.map(|(location, ..)| *location)
+			.collect();
+		assert_eq!(shared.allocated, PAYLOAD);
+		assert_eq!(shared.locations, locations.len() - STATIC - PAYLOAD);
+		let under_stand_ins = sent
+			.iter()
+			.filter(|(location, _, name)| stood_in(*location) && !gap(name));
 		assert_eq!(under_stand_ins.count() as u64, shared.zones);
 
-		let names = |zones: &[(u64, String)]| -> Vec<String> {
-			zones.iter().map(|(_, name)| name.clone()).collect()
+		let names = |zones: &[(u64, bool, String)]| -> Vec<String> {
+			zones.iter().map(|(.., name)| name.clone()).collect()
 		};
 		assert_eq!(names(&sent), names(&plain));
+		assert!(
+			sent.iter()
+				.any(|(location, _, name)| stood_in(*location)
+					&& name.starts_with("capture gap: 11"))
+		);
 
-		// What keeps a location of its own is time, not how often it ran: the
-		// gap is 4000 counter ticks, the four server ticks 3700 between them,
-		// and the build the stop cut 1300 in its one zone. Going by zone count
-		// would drop that build for a proc that ran twice for 700.
-		let mut kept: Vec<&str> = sent
-			.iter()
-			.filter(|(location, _)| !stood_in(*location))
-			.map(|(_, name)| name.as_str())
-			.collect();
-		kept.sort_unstable();
-		kept.dedup();
-		assert_eq!(kept, [
+		// What keeps a static location is time, not how often it ran: the four
+		// server ticks add up to 3700 counter ticks, the build the stop cut is
+		// 1300 in its one zone, and /datum/gas_mixture/proc/react ran twice for
+		// 700. Going by zone count would drop that build for a proc that ran
+		// twice. The next one down, 300 ticks, ties between two procs, and the
+		// higher location id wins.
+		let tier = |alloc: bool, stand_in: bool| -> Vec<&str> {
+			let mut names: Vec<&str> = sent
+				.iter()
+				.filter(|(location, zone_alloc, name)| {
+					*zone_alloc == alloc && stood_in(*location) == stand_in && !gap(name)
+				})
+				.map(|(.., name)| name.as_str())
+				.collect();
+			names.sort_unstable();
+			names.dedup();
+			names
+		};
+		assert_eq!(tier(false, false), [
+			"/datum/gas_mixture/proc/react",
 			"/datum/gas_mixture/proc/react [building]",
-			"capture gap: 11 events and 3 ticks thrown away",
 			"server_tick",
 		]);
+		assert_eq!(
+			tier(true, false),
+			["/datum/controller/proc/fire [building]"]
+		);
+	}
+
+	/// A message or section label that repeats all capture long used to take a
+	/// fresh slot every time, so the n-th copy cost n probes.
+	#[test]
+	fn the_same_text_interned_twice_is_one_entry() {
+		let capture = capture(FIXTURE, "rtracy_v3_intern.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let first = replay.intern("dmeow gave up on /global_thing".to_owned());
+		let again = replay.intern("dmeow gave up on /global_thing".to_owned());
+		assert_eq!(first, again);
+		assert_eq!(replay.strings.len(), 1);
+		let other = replay.intern("something else".to_owned());
+		assert_ne!(first, other);
+		assert_eq!(replay.string(other).as_deref(), Some("something else"));
 	}
 
 	/// Every zone in the replay, as the thread it was sent under and the name
@@ -1787,7 +1947,8 @@ mod tests {
 				*item
 					== Out::Begin {
 						ts: 4_000,
-						location: super::TAG_GAP_ZONE,
+						location: super::stand_in(super::TAG_GAP_ZONE),
+						alloc: false,
 					}
 			})
 			.expect("no gap zone");

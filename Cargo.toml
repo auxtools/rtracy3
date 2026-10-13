@@ -13,3 +13,4 @@ num-derive = "0.4.2"
 clap = { version = "4.6.1", features = ["derive"] }
 zstd = "0.14.0"
 vint64 = "1.0.1"
+rustc-hash = "2.1.3"

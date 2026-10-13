@@ -145,6 +145,48 @@ pub struct NetworkZoneBegin {
 	pub source_location: u64,
 }
 
+/// `QueueZoneBeginLean` behind a `ZoneBeginAllocSrcLoc`. Its location is the
+/// [`NetworkSourceLocationPayload`] sent just before it, and its time is the
+/// plain delta, with none of the offsets the three full forms add back.
+#[derive(Encode, Debug)]
+pub struct NetworkZoneBeginAlloc {
+	pub query_type: QueryResponseType,
+	pub timestamp: i64,
+}
+
+/// What `Worker::AddSourceLocationPayload` reads: a color as `0xRRGGBB`, a
+/// line, then the function and file names, each ended by a zero byte. Tracy
+/// matches payloads by content, so the pointer it carries goes unused.
+#[derive(Debug)]
+pub struct NetworkSourceLocationPayload<'l> {
+	pub color: [u8; 3],
+	pub line: u32,
+	pub function: &'l str,
+	pub file: &'l str,
+}
+
+/// Far longer than a proc path or a file name, and short enough that the
+/// payload's 16-bit length cannot overflow.
+const MAX_PAYLOAD_NAME: usize = 8 * 1024;
+
+impl Encode for NetworkSourceLocationPayload<'_> {
+	fn encode<E: Encoder>(&self, encoder: &mut E) -> Result<(), EncodeError> {
+		let function = cut_to_boundary(self.function, MAX_PAYLOAD_NAME);
+		let file = cut_to_boundary(self.file, MAX_PAYLOAD_NAME);
+		let [r, g, b] = self.color.map(u32::from);
+		let length = 8 + function.len() + 1 + file.len() + 1;
+		QueryResponseType::SourceLocationPayload.encode(encoder)?;
+		0u64.encode(encoder)?;
+		(length as u16).encode(encoder)?;
+		((r << 16) | (g << 8) | b).encode(encoder)?;
+		self.line.encode(encoder)?;
+		encoder.writer().write(function.as_bytes())?;
+		0u8.encode(encoder)?;
+		encoder.writer().write(file.as_bytes())?;
+		0u8.encode(encoder)
+	}
+}
+
 #[derive(Encode, Debug)]
 pub struct NetworkZoneBegin32 {
 	pub query_type: QueryResponseType,

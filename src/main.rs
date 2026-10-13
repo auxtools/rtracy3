@@ -69,16 +69,32 @@ fn main() {
 
 	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
 	println!("Adding up each proc's time, which reads the capture through once...");
-	match capture.share_cheapest_locations(skip, limit, v3::LOCATION_BUDGET) {
-		Ok(v3::Shared { locations: 0, .. }) => {}
-		Ok(shared) => println!(
-			"Tracy holds about 32,000 zone names, so the {} that took the least time here share \
-			 an \"other procs\" row in its Statistics window. That is {} zones and {:.3} seconds, \
-			 and each zone still shows its own name on the timeline.",
-			shared.locations,
-			shared.zones,
-			shared.ticks as f64 * capture.header.ns_per_tsc / 1e9
-		),
+	match capture.share_cheapest_locations(skip, limit, v3::LOCATION_BUDGET, v3::PAYLOAD_BUDGET) {
+		Ok(v3::Shared {
+			allocated: 0,
+			locations: 0,
+			..
+		}) => {}
+		Ok(shared) => {
+			if shared.allocated > 0 {
+				println!(
+					"Tracy holds about 32,000 zone names in one list and 32,000 in another, so \
+					 the {} that took the least time past the first list go in the second. Each \
+					 costs extra data per zone.",
+					shared.allocated
+				);
+			}
+			if shared.locations > 0 {
+				println!(
+					"That is not enough: the {} that took the least time here share an \"other \
+					 procs\" row in its Statistics window. That is {} zones and {:.3} seconds, \
+					 and each zone still shows its own name on the timeline.",
+					shared.locations,
+					shared.zones,
+					shared.ticks as f64 * capture.header.ns_per_tsc / 1e9
+				);
+			}
+		}
 		Err(err) => {
 			println!("Could not add up the capture's zones: {err}");
 			return;
