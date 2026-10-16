@@ -37,10 +37,14 @@ for the kinds that are not a plain interpreted call, and gains a second label as
 it closes if it did not simply return: ` [error]`, ` [restart]`, ` [deopt]` or
 ` [cut]`. An interpreted call that returned keeps its bare path.
 
-That also fixes the Statistics window. rtracy already gives each (proc, kind)
-pair its own source location, so Tracy already counted a proc's interpreted and
-JIT calls in separate rows - it just showed the same name on both, which made
-the split useless. Now the rows say which is which.
+The Statistics window gives each (proc, kind) pair its own named row, so
+interpreted and compiled calls can be compared separately.
+
+Linux 516.1687 map-send captures also name six engine phases: per-client sending,
+atom changes, mob changes, turfmap updates, animations, and worker dispatch/wait.
+Map workers retain separate thread rows; serial sends stay on `Main`. These are
+v3 engine locations, with no file-version change. The recording behavior and
+supported build are documented in [[crates/byond-tracy/README.md]].
 
 ## More zone names than Tracy holds
 
