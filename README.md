@@ -24,8 +24,8 @@ the real times, and a delta the reader cannot decode stops the replay the same
 way an unknown record tag does.
 
 Zone colors say how the proc ran - interpreted, resumed after a sleep, dmeow's
-compiled code, BYOND's own work, or dmeow building the proc rather than running
-it - and a zone recolors as it closes if a runtime error unwound through it, a
+compiled code, BYOND's own work, dmeow building the proc rather than running
+it, or a `call_ext` into a native library - and a zone recolors as it closes if a runtime error unwound through it, a
 compiled body handed its frame back, or the capture stopped while it was still
 running (grey, so it does not read as a proc that returned right at the stop). A
 stretch the recorder had to throw away shows up as its own grey zone saying how
@@ -36,6 +36,11 @@ what a color means. A proc's name gains ` [resumed]`, ` [jit]` or ` [building]`
 for the kinds that are not a plain interpreted call, and gains a second label as
 it closes if it did not simply return: ` [error]`, ` [restart]`, ` [deopt]` or
 ` [cut]`. An interpreted call that returned keeps its bare path.
+
+A `call_ext` zone is named after the library function it called, with the
+library as its file. The name comes from an ExternalName record
+([[profiling/utracy_v3.md#ExternalName]]), so it is the one zone kind whose name
+is not in the proc catalog.
 
 The Statistics window gives each (proc, kind) pair its own named row, so
 interpreted and compiled calls can be compared separately.
@@ -61,7 +66,8 @@ the most get a static source location. The next 32,000 get an allocated one:
 Tracy gets its file, line and name in a small message ahead of each of its
 zones, and gives it a Statistics row like any other. Only what is left after
 that goes out under a stand-in, one per kind (`other procs`,
-`other procs [jit]`, `other procs [resumed]`, `other procs [building]`), and
+`other procs [jit]`, `other procs [resumed]`, `other procs [building]`,
+`other call_ext zones`), and
 each of those zones is renamed to what it really is, so the timeline reads the
 same in all three cases. Capture gaps always share one `capture gaps` stand-in,
 since each gap's text is its own.
@@ -155,7 +161,7 @@ Checking a replay without a human looking at it, which is how the above was
 done:
 
 ```bash
-rtracy capture.utracy -p 8086 &
+rtracy3 capture.utracy -p 8086 &
 tracy-capture -o out.tracy -a 127.0.0.1 -p 8086 -f -s 10
 tracy-csvexport out.tracy     # every zone name, with its call count
 ```
@@ -164,7 +170,9 @@ tracy-csvexport out.tracy     # every zone name, with its call count
 client that hangs up immediately leaves every name reading `???`.
 
 # Usage
-Just run rtracy with .utracy file as arg and connect using capture or tracy
+Just run `rtracy3` with a .utracy file as arg and connect using capture or tracy.
+The binary is `rtracy3` so it can sit on PATH beside the old `rtracy`, which
+reads v2.
 
 Server support multiple connection at the same time
 
@@ -176,7 +184,7 @@ Optional arguments
 | -l limit | Limit desired amount of frames to be streamed |
 | -r dir | Checkout the capture's `.dm` paths are relative to |
 
-For example if you want to stream 30 minutes of data after 10 minutes from start (assuming you snapshot written at 10 frames per second) run ./rtracy you_file.utracy -s 6000 -l 18000
+For example if you want to stream 30 minutes of data after 10 minutes from start (assuming you snapshot written at 10 frames per second) run ./rtracy3 you_file.utracy -s 6000 -l 18000
 
 # Why
 RTracy created to resolve two main problems of @AffectedArc07 ParaTracyReplay script (https://github.com/AffectedArc07/ParaTracyReplay): 

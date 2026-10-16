@@ -3,6 +3,11 @@ name = "rtracy"
 version = "0.1.6"
 edition = "2024"
 
+# The `.utracy` v3 reader. The name leaves `rtracy` free for the v2 one.
+[[bin]]
+name = "rtracy3"
+path = "src/main.rs"
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]

@@ -39,6 +39,7 @@ const TAG_PLOT_SAMPLE: u8 = 11;
 const TAG_SECTION_SETUP: u8 = 12;
 const TAG_SECTION_ENTER: u8 = 13;
 const TAG_SECTION_LEAVE: u8 = 14;
+const TAG_EXTERNAL_NAME: u8 = 15;
 
 const REASON_RUNTIME_ERROR: u8 = 1;
 const REASON_RESTARTED: u8 = 2;
@@ -46,6 +47,7 @@ const REASON_DEOPTED: u8 = 3;
 const REASON_CUT: u8 = 4;
 const KIND_ENGINE: u8 = 3;
 const KIND_COMPILE: u8 = 4;
+const KIND_EXTERNAL: u8 = 5;
 const NO_LINE: u32 = u32::MAX;
 /// Bits in a PlotConfig record's `flags`.
 const PLOT_STEPS: u8 = 1;
@@ -67,6 +69,8 @@ const TAG_COMPILE: u64 = 5;
 /// and for every capture gap. Its payload is the tag those zones would have
 /// carried, so each kind keeps its own stand-in, color and Statistics row.
 const TAG_SHARED: u64 = 6;
+/// A `call_ext`. Its name comes from an ExternalName record, not the catalog.
+const TAG_EXTERNAL: u64 = 7;
 
 /// How many locations get a static Tracy source location. Tracy 0.14 keeps a
 /// zone's source location in 16 bits and hands out 32,765 static ones. One
@@ -94,13 +98,17 @@ fn stand_in(location: u64) -> u64 {
 }
 
 /// What each tag's stand-in is called, in tag order.
-const SHARED_NAMES: [&str; 6] = [
+const SHARED_NAMES: [&str; 8] = [
 	"other procs",
 	"other procs [resumed]",
 	"other procs [jit]",
 	"other engine zones",
 	"capture gaps",
 	"other procs [building]",
+	// the stand-in tag itself, which is never stood in for. It keeps the table
+	// indexable by tag.
+	"other locations",
+	"other call_ext zones",
 ];
 
 const COLOR_INTERPRETED: [u8; 3] = [0xAF, 0x44, 0x44];
@@ -119,6 +127,8 @@ const COLOR_ERROR: [u8; 3] = [0xFF, 0x22, 0x22];
 const COLOR_CUT: [u8; 3] = [0x70, 0x70, 0x70];
 /// dmeow building a proc rather than running one.
 const COLOR_COMPILE: [u8; 3] = [0x88, 0x44, 0xAF];
+/// A call into a native library.
+const COLOR_EXTERNAL: [u8; 3] = [0xAF, 0xAF, 0x44];
 
 /// What a zone is drawn in until something recolors it.
 fn tag_color(tag: u64) -> [u8; 3] {
@@ -128,6 +138,7 @@ fn tag_color(tag: u64) -> [u8; 3] {
 		TAG_ENGINE => COLOR_ENGINE,
 		TAG_GAP_ZONE => COLOR_GAP,
 		TAG_COMPILE => COLOR_COMPILE,
+		TAG_EXTERNAL => COLOR_EXTERNAL,
 		_ => COLOR_JIT,
 	}
 }
@@ -274,6 +285,11 @@ pub enum Record {
 		ts: u64,
 		section_id: u32,
 	},
+	ExternalName {
+		id: u32,
+		library: String,
+		function: String,
+	},
 }
 
 impl Record {
@@ -283,7 +299,8 @@ impl Record {
 			| Record::ThreadContext { .. }
 			| Record::ThreadName { .. }
 			| Record::PlotConfig { .. }
-			| Record::SectionSetup { .. } => None,
+			| Record::SectionSetup { .. }
+			| Record::ExternalName { .. } => None,
 			Record::Begin { ts, .. }
 			| Record::End { ts, .. }
 			| Record::FrameMark { ts }
@@ -502,6 +519,11 @@ impl<'a> Cursor<'a> {
 			TAG_SECTION_LEAVE => Record::SectionLeave {
 				ts: self.ts()?,
 				section_id: self.u32()?,
+			},
+			TAG_EXTERNAL_NAME => Record::ExternalName {
+				id: self.u32()?,
+				library: self.string()?,
+				function: self.string()?,
 			},
 			// records carry no length, so there is no way to find the next one
 			_ => return None,
@@ -724,6 +746,9 @@ pub struct Catalog {
 	pub strings: HashMap<u64, String>,
 	engine: [u64; ENGINE_NAMES.len() + 1],
 	shared: [u64; SHARED_NAMES.len()],
+	/// What a `call_ext` zone is called when its ExternalName record never
+	/// arrived, e.g. a chunk lost to a crash.
+	unnamed_external: u64,
 	pub events_chunk_at: u64,
 	pub skip_records: usize,
 	/// The first event's TSC. Tracy subtracts the welcome message's
@@ -805,12 +830,14 @@ impl Catalog {
 			*slot = intern(&mut strings, name);
 		}
 		let shared = SHARED_NAMES.map(|name| intern(&mut strings, name));
+		let unnamed_external = intern(&mut strings, "call_ext");
 		Ok((
 			Self {
 				procs,
 				strings,
 				engine,
 				shared,
+				unnamed_external,
 				events_chunk_at,
 				skip_records,
 				first_ts,
@@ -837,6 +864,7 @@ impl Catalog {
 					COLOR_ENGINE,
 				)
 			}
+			TAG_EXTERNAL => (self.unnamed_external, 0, 0, COLOR_EXTERNAL),
 			TAG_SHARED => {
 				// the id comes off the socket, so the payload can be anything
 				let slot = usize::try_from(payload).unwrap_or(usize::MAX);
@@ -876,6 +904,7 @@ fn location_id(loc_id: u32, kind: u8) -> u64 {
 	// proc table with nothing there, and read as `???`.
 	let tag = match kind {
 		KIND_COMPILE => TAG_COMPILE,
+		KIND_EXTERNAL => TAG_EXTERNAL,
 		_ if kind >= KIND_ENGINE => TAG_ENGINE,
 		_ => u64::from(kind),
 	};
@@ -907,6 +936,10 @@ pub struct Replay<'l> {
 	skip: u64,
 	last_frame: u64,
 	gap_locations: HashMap<u64, SourceLocation>,
+	/// Each `call_ext` zone's location, from the ExternalName records walked so
+	/// far. The record names a library function, so it cannot live in the
+	/// catalog.
+	external_locations: HashMap<u64, SourceLocation>,
 	/// This replay's own strings: gap labels and kind-suffixed proc names. The
 	/// catalog's are shared between connections and stay as they were read.
 	strings: HashMap<u64, String>,
@@ -948,6 +981,7 @@ impl<'l> Replay<'l> {
 			skip,
 			last_frame: skip.saturating_add(limit),
 			gap_locations: HashMap::new(),
+			external_locations: HashMap::new(),
 			strings: HashMap::new(),
 			functions: FxHashMap::default(),
 			plot_names: HashMap::new(),
@@ -985,8 +1019,11 @@ impl<'l> Replay<'l> {
 	}
 
 	pub fn source_location(&self, pointer: u64) -> Option<SourceLocation> {
-		if let Some(gap) = self.gap_location(pointer) {
-			return Some(gap);
+		if let Some(own) = self
+			.gap_location(pointer)
+			.or_else(|| self.external_locations.get(&pointer).copied())
+		{
+			return Some(own);
 		}
 		let mut location = self.catalog.source_location(pointer)?;
 		if let Some(function) = self.functions.get(&pointer) {
@@ -1257,6 +1294,24 @@ impl Iterator for Replay<'_> {
 						fill: u8::from(flags & PLOT_FILL != 0),
 						color,
 					});
+				}
+				// No time either, and the zones that use it come after it.
+				Record::ExternalName {
+					id,
+					library,
+					function,
+				} => {
+					let location = SourceLocation {
+						name: 0,
+						function: self.intern(function),
+						file: self.intern(library),
+						line: 0,
+						color_r: COLOR_EXTERNAL[0],
+						color_g: COLOR_EXTERNAL[1],
+						color_b: COLOR_EXTERNAL[2],
+					};
+					self.external_locations
+						.insert(location_id(id, KIND_EXTERNAL), location);
 				}
 				Record::SectionSetup { category, name } => {
 					let text = self.intern(name);
@@ -1979,6 +2034,48 @@ mod tests {
 		assert_balanced(&out);
 		// the gap itself is behind the skip point, so it emits nothing
 		assert!(replay.gap_location(4).is_none());
+	}
+
+	/// The function and library of the fixture's one `call_ext` zone, as Tracy
+	/// would read them back from the replay.
+	fn external_zone_names(replay: &super::Replay<'_>, out: &[Out]) -> (String, String) {
+		let location = super::location_id(1, super::KIND_EXTERNAL);
+		assert!(
+			out.iter()
+				.any(|item| matches!(item, Out::Begin { location: at, .. } if *at == location)),
+			"no call_ext zone was sent"
+		);
+		let at = replay.source_location(location).expect("no location");
+		(
+			replay.string(at.function).unwrap_or_default(),
+			replay.string(at.file).unwrap_or_default(),
+		)
+	}
+
+	#[test]
+	fn a_call_ext_zone_is_named_after_its_function() {
+		let capture = capture(FIXTURE, "rtracy_v3_call_ext.utracy");
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(
+			external_zone_names(&replay, &out),
+			("file_write".to_owned(), "librust_g".to_owned())
+		);
+		assert_balanced(&out);
+	}
+
+	/// The name record carries no time, so it sits ahead of the first tick and
+	/// a replay that starts later has walked past it by the time the zone
+	/// shows up.
+	#[test]
+	fn a_call_ext_name_written_before_the_skip_point_still_names_the_zone() {
+		let capture = capture(FIXTURE, "rtracy_v3_call_ext_skip.utracy");
+		let mut replay = capture.replay(4, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_eq!(
+			external_zone_names(&replay, &out),
+			("file_write".to_owned(), "librust_g".to_owned())
+		);
 	}
 
 	#[test]
