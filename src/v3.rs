@@ -188,7 +188,7 @@ const MESSAGE_COLORS: [[u8; 3]; 6] = [
 	[0xFF, 0x00, 0x00],
 ];
 
-const ENGINE_NAMES: [&str; 12] = [
+const ENGINE_NAMES: [&str; 15] = [
 	"server_tick",
 	"send_maps",
 	"dmeow compile",
@@ -201,6 +201,9 @@ const ENGINE_NAMES: [&str; 12] = [
 	"map turfmap updates",
 	"map animations",
 	"map worker dispatch and wait",
+	"erase_ref",
+	"erase_image_ref",
+	"scan_mem",
 ];
 /// Stands in for an engine zone from a writer newer than this reader.
 const ENGINE_UNKNOWN: &str = "engine";

@@ -51,6 +51,9 @@ Map workers retain separate thread rows; serial sends stay on `Main`. These are
 v3 engine locations, with no file-version change. The recording behavior and
 supported build are documented in [[crates/byond-tracy/README.md]].
 
+Captures that include a hard delete also name three engine zones: `erase_ref`,
+`erase_image_ref` and `scan_mem`. They work on both platforms.
+
 ## More zone names than Tracy holds
 
 Tracy 0.14 keeps a zone's source location in 16 bits, so one trace holds about
