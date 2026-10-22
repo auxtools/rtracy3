@@ -56,10 +56,10 @@ fn main() {
 			"Linux"
 		},
 		header.profiler_version,
-		if header.dmeow_linked {
-			" linked into dmeow"
-		} else {
-			""
+		match (header.dmeow_linked, header.dmeow_build()) {
+			(true, Some(build)) => format!(" linked into {build}"),
+			(true, None) => " linked into dmeow".to_owned(),
+			(false, _) => String::new(),
 		}
 	);
 	println!("Found {} procs", capture.catalog.procs());

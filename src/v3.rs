@@ -218,7 +218,51 @@ pub struct Header {
 	pub platform: u8,
 	pub dmeow_linked: bool,
 	pub profiler_version: String,
+	/// Empty when dmeow is not linked in, or the capture predates the field.
+	pub dmeow_commit: String,
+	/// Unix seconds, 0 in the same cases.
+	pub dmeow_built_at: u64,
 	pub header_len: u64,
+}
+
+impl Header {
+	/// e.g. `dmeow 95a07d2091a8+dirty built 2026-10-22 14:58 UTC`, or `None`
+	/// when the capture does not say.
+	pub fn dmeow_build(&self) -> Option<String> {
+		if self.dmeow_commit.is_empty() {
+			return None;
+		}
+		Some(format!(
+			"dmeow {} built {}",
+			self.dmeow_commit,
+			utc_minute(self.dmeow_built_at)
+		))
+	}
+}
+
+/// `YYYY-MM-DD HH:MM UTC`. Howard Hinnant's `civil_from_days`, since one
+/// timestamp is not worth a date crate.
+fn utc_minute(unix_secs: u64) -> String {
+	let days = (unix_secs / 86_400) as i64 + 719_468;
+	let era = days.div_euclid(146_097);
+	let day_of_era = days - era * 146_097;
+	let year_of_era =
+		(day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+	let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+	let shifted_month = (5 * day_of_year + 2) / 153;
+	let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+	let month = if shifted_month < 10 {
+		shifted_month + 3
+	} else {
+		shifted_month - 9
+	};
+	let year = year_of_era + era * 400 + i64::from(month <= 2);
+	let minute_of_day = unix_secs % 86_400 / 60;
+	format!(
+		"{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+		minute_of_day / 60,
+		minute_of_day % 60
+	)
 }
 
 #[derive(Debug, PartialEq)]
@@ -550,7 +594,7 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 		return Err(format!("expected utracy version {VERSION}, got {version}"));
 	}
 	let header_len = u64::from(cursor.u32().ok_or_else(short)?);
-	let header = Header {
+	let mut header = Header {
 		ns_per_tsc: cursor.f64().ok_or_else(short)?,
 		resolution_ns: cursor.u64().ok_or_else(short)?,
 		epoch_unix_ns: cursor.u64().ok_or_else(short)?,
@@ -560,8 +604,15 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 		platform: cursor.u8().ok_or_else(short)?,
 		dmeow_linked: cursor.u8().ok_or_else(short)? != 0,
 		profiler_version: cursor.string().ok_or_else(short)?,
+		dmeow_commit: String::new(),
+		dmeow_built_at: 0,
 		header_len,
 	};
+	// older writers stop before these
+	if (cursor.at as u64) < header_len {
+		header.dmeow_commit = cursor.string().ok_or_else(short)?;
+		header.dmeow_built_at = cursor.u64().ok_or_else(short)?;
+	}
 	if header.ns_per_tsc <= 0.0 {
 		return Err(format!("nonsense tsc multiplier {}", header.ns_per_tsc));
 	}
@@ -1411,10 +1462,10 @@ pub fn network_header(header: &Header, first_ts: u64) -> NetworkHeader {
 			} else {
 				"Linux"
 			},
-			if header.dmeow_linked {
-				"linked in, so JIT zones can appear"
-			} else {
-				"not loaded"
+			match (header.dmeow_linked, header.dmeow_build()) {
+				(true, Some(build)) => format!("linked in, so JIT zones can appear\n{build}"),
+				(true, None) => "linked in, so JIT zones can appear".to_owned(),
+				(false, _) => "not loaded".to_owned(),
 			}
 		)),
 	}
@@ -1553,7 +1604,7 @@ mod tests {
 
 	use std::collections::{HashMap, HashSet};
 
-	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, GAME_THREAD, Out};
+	use super::{COLOR_CUT, COLOR_DEOPTED, COLOR_ERROR, Capture, GAME_THREAD, Out, read_header};
 
 	/// Matches `crates/byond-tracy/src/fixture.rs`.
 	const WORKER: u32 = 2;
@@ -1607,10 +1658,36 @@ mod tests {
 		let capture = capture(FIXTURE, "rtracy_v3_header.utracy");
 		assert_eq!(capture.header.byond_build, 1687);
 		assert!(capture.header.dmeow_linked);
+		assert_eq!(
+			capture.header.dmeow_build().as_deref(),
+			Some("dmeow 95a07d2091a8+dirty built 2026-10-22 14:58 UTC")
+		);
 		assert_eq!(capture.catalog.procs(), 3);
 		// the catalog fills its own chunk, so a client starts on the next one
 		assert_eq!(capture.catalog.skip_records, 0);
 		assert!(capture.catalog.events_chunk_at > capture.header.header_len);
+	}
+
+	/// Expected values from Python's `datetime`.
+	#[test]
+	fn build_dates_land_on_the_right_day() {
+		assert_eq!(super::utc_minute(0), "1970-01-01 00:00 UTC");
+		assert_eq!(super::utc_minute(951_782_400), "2000-02-29 00:00 UTC");
+		assert_eq!(super::utc_minute(4_107_542_399), "2100-02-28 23:59 UTC");
+	}
+
+	/// Captures from before the dmeow build fields still open, with no build.
+	#[test]
+	fn a_header_without_the_dmeow_build_still_reads() {
+		let header_len = read_header(FIXTURE).unwrap().header_len as usize;
+		// the fixture's commit string, its length prefix, and the u64 after it
+		let old_len = header_len - (2 + "95a07d2091a8+dirty".len() + 8);
+		let mut old = FIXTURE[..old_len].to_vec();
+		old[12..16].copy_from_slice(&(old_len as u32).to_le_bytes());
+		let header = read_header(&old).unwrap();
+		assert!(header.dmeow_linked);
+		assert_eq!(header.dmeow_build(), None);
+		assert_eq!(header.header_len, old_len as u64);
 	}
 
 	/// Tracy makes the welcome message's `init_begin` the trace's zero. A
