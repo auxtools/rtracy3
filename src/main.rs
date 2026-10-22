@@ -68,7 +68,7 @@ fn main() {
 	}
 
 	let (skip, limit) = (u64::from(args.skip), u64::from(args.limit));
-	println!("Adding up each proc's time, which reads the capture through once...");
+	println!("Adding up each proc's time...");
 	match capture.share_cheapest_locations(skip, limit, v3::LOCATION_BUDGET, v3::PAYLOAD_BUDGET) {
 		Ok(v3::Shared {
 			allocated: 0,

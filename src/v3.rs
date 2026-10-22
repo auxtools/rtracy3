@@ -222,6 +222,9 @@ pub struct Header {
 	pub dmeow_commit: String,
 	/// Unix seconds, 0 in the same cases.
 	pub dmeow_built_at: u64,
+	/// Every chunk carries a table of per-location totals after its records.
+	/// False for captures from older writers.
+	pub chunk_totals: bool,
 	pub header_len: u64,
 }
 
@@ -606,12 +609,16 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 		profiler_version: cursor.string().ok_or_else(short)?,
 		dmeow_commit: String::new(),
 		dmeow_built_at: 0,
+		chunk_totals: false,
 		header_len,
 	};
 	// older writers stop before these
 	if (cursor.at as u64) < header_len {
 		header.dmeow_commit = cursor.string().ok_or_else(short)?;
 		header.dmeow_built_at = cursor.u64().ok_or_else(short)?;
+	}
+	if (cursor.at as u64) < header_len {
+		header.chunk_totals = cursor.u8().ok_or_else(short)? != 0;
 	}
 	if header.ns_per_tsc <= 0.0 {
 		return Err(format!("nonsense tsc multiplier {}", header.ns_per_tsc));
@@ -662,16 +669,17 @@ enum Fetched {
 const READ_AHEAD: usize = 4;
 
 impl ChunkStream {
-	pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
+	pub fn open(path: &Path, header: &Header, offset: u64) -> io::Result<Self> {
 		let mut file = BufReader::new(File::open(path)?);
 		file.seek(SeekFrom::Start(offset))?;
+		let totals = header.chunk_totals;
 		let (sender, chunks) = mpsc::sync_channel(READ_AHEAD);
 		// The thread ends when a send fails, which is what dropping this stream
 		// before the end of the file does.
 		thread::spawn(move || {
 			let mut start = offset;
 			loop {
-				let fetched = match read_chunk(&mut file) {
+				let fetched = match read_chunk(&mut file, totals) {
 					Ok(Some((raw, size))) => {
 						let chunk = Fetched::Chunk { start, raw };
 						start += size;
@@ -727,20 +735,26 @@ impl ChunkStream {
 /// The next chunk's records and how many bytes it took in the file. `None` when
 /// the file ends where a chunk would start, or inside one: the writer was still
 /// mid-chunk when the process died.
-fn read_chunk(file: &mut BufReader<File>) -> Result<Option<(Vec<u8>, u64)>, String> {
-	let mut lengths = [0u8; 8];
-	if !read_fully(file, &mut lengths).map_err(|err| format!("read failed: {err}"))? {
+///
+/// With `totals`, the chunk's table is read past rather than used, but it still
+/// has to be all there: [`Capture::share_cheapest_locations`] drops a chunk
+/// whose table was cut, so the replay drops it too.
+fn read_chunk(file: &mut BufReader<File>, totals: bool) -> Result<Option<(Vec<u8>, u64)>, String> {
+	let read_failed = |err: io::Error| format!("read failed: {err}");
+	let mut lengths = [0u8; 16];
+	let framing = if totals { 16 } else { 8 };
+	if !read_fully(file, &mut lengths[..framing]).map_err(read_failed)? {
 		return Ok(None);
 	}
-	let compressed_len = u32::from_le_bytes(lengths[0..4].try_into().unwrap()) as usize;
-	let raw_len = u32::from_le_bytes(lengths[4..8].try_into().unwrap()) as usize;
-	let mut compressed = vec![0u8; compressed_len];
-	if !read_fully(file, &mut compressed).map_err(|err| format!("read failed: {err}"))? {
+	let len_at = |at: usize| u32::from_le_bytes(lengths[at..at + 4].try_into().unwrap()) as usize;
+	let (compressed_len, raw_len, table_len) = (len_at(0), len_at(4), len_at(8));
+	let mut compressed = vec![0u8; compressed_len + table_len];
+	if !read_fully(file, &mut compressed).map_err(read_failed)? {
 		return Ok(None);
 	}
-	let raw = zstd::bulk::decompress(&compressed, raw_len)
+	let raw = zstd::bulk::decompress(&compressed[..compressed_len], raw_len)
 		.map_err(|err| format!("a chunk would not decompress: {err}"))?;
-	Ok(Some((raw, 8 + compressed_len as u64)))
+	Ok(Some((raw, (framing + compressed.len()) as u64)))
 }
 
 impl Iterator for ChunkStream {
@@ -838,7 +852,7 @@ impl Catalog {
 	/// Reads every ProcCatalog record. The spec puts them before any other
 	/// record, so this stops at the first record that is not one.
 	pub fn load(path: &Path, header: &Header) -> io::Result<(Self, Option<String>)> {
-		let mut stream = ChunkStream::open(path, header.header_len)?;
+		let mut stream = ChunkStream::open(path, header, header.header_len)?;
 		let mut procs = HashMap::new();
 		let mut strings = HashMap::new();
 		strings.insert(0, String::new());
@@ -1523,6 +1537,10 @@ impl Capture {
 	/// procs called 2.4 million times. Keeping the most-called put nearly every
 	/// proc dmeow built under one, since a proc is built once or twice: 505
 	/// seconds' worth. This rule left 2.3 seconds.
+	///
+	/// A capture whose chunks carry totals skips the replay for the whole
+	/// capture. A window still replays, since a chunk's table cannot be split
+	/// at a tick.
 	pub fn share_cheapest_locations(
 		&mut self,
 		skip: u64,
@@ -1530,32 +1548,12 @@ impl Capture {
 		static_budget: usize,
 		payload_budget: usize,
 	) -> io::Result<Shared> {
-		// location to the ticks spent inside its zones and how many there were
-		let mut used: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
-		let mut open: FxHashMap<u32, Vec<(u64, u64)>> = FxHashMap::default();
-		let mut thread = GAME_THREAD;
-		for out in self.replay(skip, limit)? {
-			match out {
-				Out::Thread { id } => thread = id,
-				Out::Begin { ts, location, .. } => {
-					open.entry(thread).or_default().push((location, ts))
-				}
-				Out::End { ts } => {
-					if let Some((location, began)) = open.entry(thread).or_default().pop() {
-						let (ticks, zones) = used.entry(location).or_default();
-						*ticks += ts.saturating_sub(began);
-						*zones += 1;
-					}
-				}
-				_ => {}
-			}
-		}
-		// zones the capture never closed are sent too
-		for (location, _) in open.into_values().flatten() {
-			used.entry(location).or_default().1 += 1;
-		}
-		// gaps already go out under their stand-in, which has nothing to rank
-		used.retain(|location, _| location & TAG_MASK != TAG_SHARED);
+		let whole_capture = skip == 0 && limit >= u64::from(u32::MAX);
+		let used = if self.header.chunk_totals && whole_capture {
+			self.used_from_totals()?
+		} else {
+			self.used_by_replay(skip, limit)?
+		};
 		let mut ranked: Vec<(u64, u64, u64)> = used
 			.into_iter()
 			.map(|(location, (ticks, zones))| (ticks, zones, location))
@@ -1581,10 +1579,78 @@ impl Capture {
 		})
 	}
 
+	/// Location to the ticks spent inside its zones and how many there were.
+	fn used_by_replay(&self, skip: u64, limit: u64) -> io::Result<FxHashMap<u64, (u64, u64)>> {
+		let mut used: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
+		let mut open: FxHashMap<u32, Vec<(u64, u64)>> = FxHashMap::default();
+		let mut thread = GAME_THREAD;
+		for out in self.replay(skip, limit)? {
+			match out {
+				Out::Thread { id } => thread = id,
+				Out::Begin { ts, location, .. } => {
+					open.entry(thread).or_default().push((location, ts))
+				}
+				Out::End { ts } => {
+					if let Some((location, began)) = open.entry(thread).or_default().pop() {
+						let (ticks, zones) = used.entry(location).or_default();
+						*ticks += ts.saturating_sub(began);
+						*zones += 1;
+					}
+				}
+				_ => {}
+			}
+		}
+		// zones the capture never closed are sent too
+		for (location, _) in open.into_values().flatten() {
+			used.entry(location).or_default().1 += 1;
+		}
+		// gaps already go out under their stand-in, which has nothing to rank
+		used.retain(|location, _| location & TAG_MASK != TAG_SHARED);
+		Ok(used)
+	}
+
+	/// The same map out of the chunks' tables, without decompressing a single
+	/// record. It stops where the replay stops for a cut file, at the first
+	/// chunk that is not all there. A chunk whose records are corrupt but whose
+	/// table reads still counts here, where the replay would stop at it.
+	fn used_from_totals(&self) -> io::Result<FxHashMap<u64, (u64, u64)>> {
+		let mut file = BufReader::new(File::open(&self.path)?);
+		file.seek(SeekFrom::Start(self.header.header_len))?;
+		let mut used: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
+		let mut lengths = [0u8; 16];
+		let mut table = Vec::new();
+		while read_fully(&mut file, &mut lengths)? {
+			let len_at =
+				|at: usize| u32::from_le_bytes(lengths[at..at + 4].try_into().unwrap()) as usize;
+			let (compressed_len, table_len, table_raw_len) = (len_at(0), len_at(8), len_at(12));
+			file.seek_relative(compressed_len as i64)?;
+			table.resize(table_len, 0);
+			if !read_fully(&mut file, &mut table)? {
+				break;
+			}
+			if table_len == 0 {
+				continue;
+			}
+			let Ok(rows) = zstd::bulk::decompress(&table, table_raw_len) else {
+				break;
+			};
+			// u32 loc_id, u8 kind, u64 incl, u64 self, u32 zones
+			for row in rows.as_chunks::<25>().0 {
+				let loc_id = u32::from_le_bytes(row[0..4].try_into().unwrap());
+				let incl = u64::from_le_bytes(row[5..13].try_into().unwrap());
+				let zones = u32::from_le_bytes(row[21..25].try_into().unwrap());
+				let (ticks, count) = used.entry(location_id(loc_id, row[4])).or_default();
+				*ticks += incl;
+				*count += u64::from(zones);
+			}
+		}
+		Ok(used)
+	}
+
 	/// A fresh stream positioned at the first record that is not a catalog
 	/// entry, so a second connection does not decompress the catalog again.
 	pub fn replay(&self, skip: u64, limit: u64) -> io::Result<Replay<'_>> {
-		let mut stream = ChunkStream::open(&self.path, self.catalog.events_chunk_at)?;
+		let mut stream = ChunkStream::open(&self.path, &self.header, self.catalog.events_chunk_at)?;
 		for _ in 0..self.catalog.skip_records {
 			stream.next();
 		}
@@ -1621,6 +1687,18 @@ mod tests {
 		capture
 	}
 
+	/// Where each chunk starts, walking the 16-byte framing the fixture uses.
+	fn chunk_starts(bytes: &[u8]) -> Vec<usize> {
+		let len_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+		let mut starts = Vec::new();
+		let mut at = len_at(12);
+		while at < bytes.len() {
+			starts.push(at);
+			at += 16 + len_at(at) + len_at(at + 8);
+		}
+		starts
+	}
+
 	fn marks(out: &[Out]) -> usize {
 		out.iter()
 			.filter(|item| matches!(item, Out::FrameMark { .. }))
@@ -1653,6 +1731,19 @@ mod tests {
 		}
 	}
 
+	/// The fixture closes zones every way the spec allows - a gap, a cut, and
+	/// the end of the capture on a worker - so a table that disagrees with the
+	/// replay about any of them shows here.
+	#[test]
+	fn the_chunk_tables_add_up_to_what_the_replay_does() {
+		let capture = capture(FIXTURE, "rtracy_v3_totals.utracy");
+		assert!(capture.header.chunk_totals);
+		let from_totals = capture.used_from_totals().unwrap();
+		assert!(!from_totals.is_empty());
+		let by_replay = capture.used_by_replay(0, u64::from(u32::MAX)).unwrap();
+		assert_eq!(from_totals, by_replay);
+	}
+
 	#[test]
 	fn the_header_and_catalog_read_back() {
 		let capture = capture(FIXTURE, "rtracy_v3_header.utracy");
@@ -1680,13 +1771,15 @@ mod tests {
 	#[test]
 	fn a_header_without_the_dmeow_build_still_reads() {
 		let header_len = read_header(FIXTURE).unwrap().header_len as usize;
-		// the fixture's commit string, its length prefix, and the u64 after it
-		let old_len = header_len - (2 + "95a07d2091a8+dirty".len() + 8);
+		// the fixture's commit string, its length prefix, the u64 after it, and
+		// the chunk_totals byte
+		let old_len = header_len - (2 + "95a07d2091a8+dirty".len() + 8 + 1);
 		let mut old = FIXTURE[..old_len].to_vec();
 		old[12..16].copy_from_slice(&(old_len as u32).to_le_bytes());
 		let header = read_header(&old).unwrap();
 		assert!(header.dmeow_linked);
 		assert_eq!(header.dmeow_build(), None);
+		assert!(!header.chunk_totals);
 		assert_eq!(header.header_len, old_len as u64);
 	}
 
@@ -2336,7 +2429,7 @@ mod tests {
 	fn resuming_at_a_chunk_boundary_gives_the_same_timestamps() {
 		let capture = capture(FIXTURE, "rtracy_v3_resume.utracy");
 		let stamps = |offset: u64| -> Vec<u64> {
-			super::ChunkStream::open(&capture.path, offset)
+			super::ChunkStream::open(&capture.path, &capture.header, offset)
 				.unwrap()
 				.filter_map(|record| record.ts())
 				.collect()
@@ -2347,20 +2440,16 @@ mod tests {
 		// every chunk in the file, not just the one a client resumes on: the
 		// catalog chunk carries no timestamp, so starting there would agree
 		// whether or not the running value is reset
-		let mut offset = capture.header.header_len;
-		let mut checked = 0;
-		while offset < FIXTURE.len() as u64 {
-			let tail = stamps(offset);
+		let starts = chunk_starts(FIXTURE);
+		assert_eq!(starts.len(), 3);
+		for offset in starts {
+			let tail = stamps(offset as u64);
 			assert_eq!(
 				whole[whole.len() - tail.len()..],
 				tail,
 				"from chunk at {offset}"
 			);
-			let at = offset as usize;
-			offset += 8 + u64::from(u32::from_le_bytes(FIXTURE[at..at + 4].try_into().unwrap()));
-			checked += 1;
 		}
-		assert_eq!(checked, 3);
 	}
 
 	/// A varint the crate rejects - here a zero written in the 9-byte form it
@@ -2375,16 +2464,12 @@ mod tests {
 
 		// in place of the fixture's last chunk, since the EndOfCapture in it
 		// would stop the replay before this one is ever read
-		let header_len = u32::from_le_bytes(FIXTURE[12..16].try_into().unwrap()) as usize;
-		let mut last = header_len;
-		let mut at = header_len;
-		while at < FIXTURE.len() {
-			last = at;
-			at += 8 + u32::from_le_bytes(FIXTURE[at..at + 4].try_into().unwrap()) as usize;
-		}
+		let last = *chunk_starts(FIXTURE).last().unwrap();
 		let mut bytes = FIXTURE[..last].to_vec();
-		bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-		bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+		// no table: both of its lengths are zero
+		for len in [compressed.len(), raw.len(), 0, 0] {
+			bytes.extend_from_slice(&(len as u32).to_le_bytes());
+		}
 		bytes.extend_from_slice(&compressed);
 
 		let capture = capture(&bytes, "rtracy_v3_bad_varint.utracy");
@@ -2399,7 +2484,11 @@ mod tests {
 	#[test]
 	fn a_corrupt_chunk_stops_the_replay_and_says_so() {
 		let mut bytes = FIXTURE.to_vec();
-		let at = bytes.len() - 4;
+		// near the end of the last chunk's records, not in its table, which the
+		// replay reads past without decompressing
+		let last = *chunk_starts(FIXTURE).last().unwrap();
+		let records_len = u32::from_le_bytes(FIXTURE[last..last + 4].try_into().unwrap());
+		let at = last + 16 + records_len as usize - 4;
 		bytes[at] ^= 0xFF;
 		let capture = capture(&bytes, "rtracy_v3_corrupt.utracy");
 		let mut replay = capture.replay(0, u64::MAX).unwrap();

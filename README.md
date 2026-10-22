@@ -87,10 +87,13 @@ A 30,000-tick window of that capture (`-l 30000`) has 39,838 locations. It
 replays into `tracy-capture` with every one named and no stand-in, and
 `tracy-csvexport` lists 39,838 rows for it.
 
-Reading the 3.4 GB capture through takes 63 seconds on this machine, during
-which rtracy says what it is doing and accepts no connection. Reading it is a
-second thread decompressing ahead of the one that adds things up, and a fast
-hash for the per-location totals.
+The writer stores those per-location totals in a small table beside each chunk
+([[profiling/utracy_v3.md#Totals table]]), so for the whole capture rtracy reads
+the tables and decompresses no records. A capture from a writer without the
+tables, or a `-s`/`-l` window, still reads the records through. On the 3.4 GB
+capture, which predates the tables, that takes 63 seconds on this machine,
+during which rtracy says what it is doing and accepts no connection. How long
+the tables take on a capture that size is not measured yet.
 
 It goes by time rather than by how often a proc ran because dmeow builds a proc
 once or twice. Keeping the most-called put nearly every build under a stand-in,
