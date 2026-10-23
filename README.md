@@ -52,7 +52,8 @@ v3 engine locations, with no file-version change. The recording behavior and
 supported build are documented in [[crates/byond-tracy/README.md]].
 
 Captures that include a hard delete also name three engine zones: `erase_ref`,
-`erase_image_ref` and `scan_mem`. They work on both platforms.
+`erase_image_ref` and `scan_mem`. They work on both platforms. Linux captures
+can also hold `rebalance_strings`, BYOND rebuilding its string tree.
 
 ## More zone names than Tracy holds
 
