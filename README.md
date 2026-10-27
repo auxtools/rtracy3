@@ -55,6 +55,10 @@ Captures that include a hard delete also name three engine zones: `erase_ref`,
 `erase_image_ref` and `scan_mem`. They work on both platforms. Linux captures
 can also hold `rebalance_strings`, BYOND rebuilding its string tree.
 
+A capture taken while the replay recorder runs also names six more:
+`replay tick` and the five phases inside it, `replay atoms`, `replay turfs`,
+`replay vis_contents`, `replay clients` and `replay animations`.
+
 ## More zone names than Tracy holds
 
 Tracy 0.14 keeps a zone's source location in 16 bits, so one trace holds about

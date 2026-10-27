@@ -188,7 +188,7 @@ const MESSAGE_COLORS: [[u8; 3]; 6] = [
 	[0xFF, 0x00, 0x00],
 ];
 
-const ENGINE_NAMES: [&str; 16] = [
+const ENGINE_NAMES: [&str; 22] = [
 	"server_tick",
 	"send_maps",
 	"dmeow compile",
@@ -205,6 +205,12 @@ const ENGINE_NAMES: [&str; 16] = [
 	"erase_image_ref",
 	"scan_mem",
 	"rebalance_strings",
+	"replay tick",
+	"replay atoms",
+	"replay turfs",
+	"replay vis_contents",
+	"replay clients",
+	"replay animations",
 ];
 /// Stands in for an engine zone from a writer newer than this reader.
 const ENGINE_UNKNOWN: &str = "engine";
