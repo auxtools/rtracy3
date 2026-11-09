@@ -352,7 +352,8 @@ pub enum ServerQueryType {
 	ServerQueryParameter,
 	ServerQueryFiberName,
 	ServerQueryExternalName,
-	// Items above are high priority. Split order must be preserved. See IsQueryPrio().
+	// Items above are high priority. Split order must be preserved. See
+	// IsQueryPrio().
 	ServerQueryDisconnect,
 	ServerQueryCallstackFrame,
 	ServerQuerySymbol,

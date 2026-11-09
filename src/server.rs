@@ -252,8 +252,8 @@ impl Wire<'_> {
 						string: U16SizeString(&name),
 					})?;
 				}
-				// A plot is named by the pointer it was announced under, so this
-				// answers out of the same string table a zone name does.
+				// A plot is named by the pointer it was announced under, so
+				// this answers out of the same string table a zone name does.
 				ServerQueryType::ServerQueryPlotName => {
 					let name = replay
 						.string(request.pointer)

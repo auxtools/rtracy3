@@ -1,3 +1,4 @@
+mod parts;
 mod server;
 mod structs;
 mod v3;
@@ -14,7 +15,8 @@ use crate::server::handle_client;
 
 #[derive(Parser)]
 struct CliArgs {
-	/// Utracy snapshot file
+	/// Utracy snapshot file. For a capture split into `.001`, `.002`, ...
+	/// parts, give the name without the number or any one part
 	file: String,
 
 	/// Port on which server will be run
@@ -45,6 +47,10 @@ fn main() {
 			return;
 		}
 	};
+	let parts = parts::part_paths(&capture.path).len();
+	if parts > 1 {
+		println!("Reading {parts} parts as one capture");
+	}
 	let header = &capture.header;
 	println!(
 		"Captured process: DreamDaemon {}.{} on {}, by byond_tracy {}{}",

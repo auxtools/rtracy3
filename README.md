@@ -182,6 +182,9 @@ client that hangs up immediately leaves every name reading `???`.
 
 # Usage
 Just run `rtracy3` with a .utracy file as arg and connect using capture or tracy.
+
+A capture byond-tracy split into `x.utracy.001`, `.002`, ... opens the same way:
+give `x.utracy` or any one part, and rtracy3 reads the parts as one file.
 The binary is `rtracy3` so it can sit on PATH beside the old `rtracy`, which
 reads v2.
 

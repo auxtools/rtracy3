@@ -10,7 +10,6 @@
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
-	fs::File,
 	hash::{DefaultHasher, Hash, Hasher},
 	io::{self, BufReader, Read, Seek, SeekFrom},
 	path::{Path, PathBuf},
@@ -20,7 +19,10 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use crate::structs::{NetworkHeader, SourceLocation};
+use crate::{
+	parts::Parts,
+	structs::{NetworkHeader, SourceLocation},
+};
 
 pub const VERSION: u32 = 3;
 pub const MAGIC: &[u8; 8] = b"utracydm";
@@ -677,7 +679,7 @@ const READ_AHEAD: usize = 4;
 
 impl ChunkStream {
 	pub fn open(path: &Path, header: &Header, offset: u64) -> io::Result<Self> {
-		let mut file = BufReader::new(File::open(path)?);
+		let mut file = BufReader::new(Parts::open(path)?);
 		file.seek(SeekFrom::Start(offset))?;
 		let totals = header.chunk_totals;
 		let (sender, chunks) = mpsc::sync_channel(READ_AHEAD);
@@ -746,7 +748,7 @@ impl ChunkStream {
 /// With `totals`, the chunk's table is read past rather than used, but it still
 /// has to be all there: [`Capture::share_cheapest_locations`] drops a chunk
 /// whose table was cut, so the replay drops it too.
-fn read_chunk(file: &mut BufReader<File>, totals: bool) -> Result<Option<(Vec<u8>, u64)>, String> {
+fn read_chunk(file: &mut BufReader<Parts>, totals: bool) -> Result<Option<(Vec<u8>, u64)>, String> {
 	let read_failed = |err: io::Error| format!("read failed: {err}");
 	let mut lengths = [0u8; 16];
 	let framing = if totals { 16 } else { 8 };
@@ -796,7 +798,7 @@ impl Iterator for ChunkStream {
 }
 
 /// `false` when the file ran out before `buf` was full.
-fn read_fully(file: &mut BufReader<File>, buf: &mut [u8]) -> io::Result<bool> {
+fn read_fully(file: &mut BufReader<Parts>, buf: &mut [u8]) -> io::Result<bool> {
 	let mut filled = 0;
 	while filled < buf.len() {
 		match file.read(&mut buf[filled..])? {
@@ -1513,7 +1515,7 @@ pub struct Capture {
 impl Capture {
 	pub fn open(path: PathBuf) -> Result<(Self, Option<String>), String> {
 		let mut opening = [0u8; 1024];
-		let read = File::open(&path)
+		let read = Parts::open(&path)
 			.and_then(|mut file| file.read(&mut opening))
 			.map_err(|err| format!("{err}"))?;
 		let header = read_header(&opening[..read])?;
@@ -1621,7 +1623,7 @@ impl Capture {
 	/// chunk that is not all there. A chunk whose records are corrupt but whose
 	/// table reads still counts here, where the replay would stop at it.
 	fn used_from_totals(&self) -> io::Result<FxHashMap<u64, (u64, u64)>> {
-		let mut file = BufReader::new(File::open(&self.path)?);
+		let mut file = BufReader::new(Parts::open(&self.path)?);
 		file.seek(SeekFrom::Start(self.header.header_len))?;
 		let mut used: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
 		let mut lengths = [0u8; 16];
@@ -2426,6 +2428,37 @@ mod tests {
 			// the end of the capture closes the build it was still inside
 			10_000
 		]);
+	}
+
+	/// A server's parts end wherever the size limit lands, mid-chunk and even
+	/// mid-length-field, so a replay has to read straight across them, from the
+	/// start and from a resume offset.
+	#[test]
+	fn a_split_capture_replays_like_the_whole_one() {
+		let whole = capture(FIXTURE, "rtracy_v3_unsplit.utracy");
+		let dir = std::env::temp_dir().join("rtracy_v3_split");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		for (number, part) in FIXTURE.chunks(97).enumerate() {
+			fs::write(dir.join(format!("a.utracy.{:03}", number + 1)), part).unwrap();
+		}
+		for opened in ["a.utracy", "a.utracy.001"] {
+			let (split, problem) = Capture::open(dir.join(opened)).unwrap();
+			assert_eq!(problem, None);
+			let replay =
+				|capture: &Capture| -> Vec<Out> { capture.replay(0, u64::MAX).unwrap().collect() };
+			assert_eq!(replay(&split), replay(&whole));
+			for offset in chunk_starts(FIXTURE) {
+				let from = |capture: &Capture| -> Vec<u64> {
+					super::ChunkStream::open(&capture.path, &capture.header, offset as u64)
+						.unwrap()
+						.filter_map(|record| record.ts())
+						.collect()
+				};
+				assert_eq!(from(&split), from(&whole));
+			}
+		}
+		let _ = fs::remove_dir_all(dir);
 	}
 
 	/// Every delta is measured within its own chunk, so a client resuming at a
