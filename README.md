@@ -7,7 +7,7 @@ checkout it came from and is no longer where changes go - edit this copy.
 This is a server for streaming `.utracy` capture files into the
 [Tracy](https://github.com/wolfpld/tracy) profiler.
 
-Works with Tracy 0.14 (protocol 82)
+Works with Tracy 0.14 and 0.15 (protocol 82 and 83)
 
 This server allow partial streaming of large snapshots to prevent huge memory usage
 
@@ -61,7 +61,7 @@ A capture taken while the replay recorder runs also names six more:
 
 ## More zone names than Tracy holds
 
-Tracy 0.14 keeps a zone's source location in 16 bits, so one trace holds about
+Tracy 0.14 and 0.15 keep a zone's source location in 16 bits, so one trace holds about
 32,765 static ones, and about as many allocated ones in a separate list. rtracy
 uses one per (proc, kind) pair, and a full round has more than the first list
 holds: a 97-minute capture of a live round has 50,316. One past a list's limit
@@ -159,7 +159,8 @@ describes that format.
 
 The v3 reader has been checked against Tracy 0.14 itself: a capture from a live
 DreamDaemon replays with every zone named, and the per-proc call counts Tracy
-reports match what the DM source calls.
+reports match what the DM source calls. Tracy 0.15's `tracy-capture` has only
+replayed `tests/fixtures/capture.utracy`, which came back with all its zones.
 
 The per-thread split was checked the same way, replaying
 `tests/fixtures/capture.utracy`: `tracy-csvexport -u` has a `thread` column, and

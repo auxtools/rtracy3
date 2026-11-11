@@ -74,9 +74,9 @@ const TAG_SHARED: u64 = 6;
 /// A `call_ext`. Its name comes from an ExternalName record, not the catalog.
 const TAG_EXTERNAL: u64 = 7;
 
-/// How many locations get a static Tracy source location. Tracy 0.14 keeps a
-/// zone's source location in 16 bits and hands out 32,765 static ones. One
-/// more and tracy-capture stops with "Too many source locations", while the
+/// How many locations get a static Tracy source location. Tracy 0.14 and 0.15
+/// keep a zone's source location in 16 bits and hands out 32,765 static ones.
+/// One more and tracy-capture stops with "Too many source locations", while the
 /// GUI crashes. The slack is for the stand-ins.
 pub const LOCATION_BUDGET: usize = 32_000;
 

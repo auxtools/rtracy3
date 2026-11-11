@@ -13,7 +13,8 @@ pub const BINCODE_CONFIG: Configuration<LittleEndian, Fixint> = bincode::config:
 	.with_little_endian()
 	.with_fixed_int_encoding();
 
-pub const PROTOCOL_VERSION: u32 = 82;
+// 83 only changed the order a client sends lock events in, and we send none.
+pub const PROTOCOL_VERSIONS: std::ops::RangeInclusive<u32> = 82..=83;
 pub const PROTOCOL_OFFSET_16BIT: i64 = 1 << 16;
 pub const PROTOCOL_OFFSET_32BIT: i64 = (1 << 16) + (1 << 32);
 /// What Tracy adds back to the 16-bit length form, so that form starts where

@@ -18,7 +18,7 @@ use crate::{
 		NetworkSourceCode, NetworkSourceCodeData, NetworkSourceLocationPayload,
 		NetworkThreadContext, NetworkZoneBegin, NetworkZoneBegin16, NetworkZoneBegin32,
 		NetworkZoneBeginAlloc, NetworkZoneColor, NetworkZoneEnd, NetworkZoneEnd16,
-		NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSION,
+		NetworkZoneEnd32, PROTOCOL_OFFSET_16BIT, PROTOCOL_OFFSET_32BIT, PROTOCOL_VERSIONS,
 		QueryResponseType, ServerQueryType, SingleString, U16SizeString, WriterBox,
 	},
 	v3,
@@ -362,12 +362,14 @@ fn handshake(
 	}
 	let version: u32 =
 		bincode::decode_from_reader(&mut reader, BINCODE_CONFIG).map_err(|e| format!("{e}"))?;
-	if version != PROTOCOL_VERSION {
+	if !PROTOCOL_VERSIONS.contains(&version) {
 		writer
 			.write(&[HandshakeStatus::HandshakeProtocolMismatch as u8])
 			.map_err(|e| format!("{e}"))?;
 		return Err(format!(
-			"Invalid client version, expected {PROTOCOL_VERSION}, got {version}"
+			"Invalid client version, expected {}..={}, got {version}",
+			PROTOCOL_VERSIONS.start(),
+			PROTOCOL_VERSIONS.end()
 		));
 	}
 
