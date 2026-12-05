@@ -1,8 +1,7 @@
 # RTracy server
 
-Vendored from [`Absolucy/rtracy`](https://github.com/Absolucy/rtracy) (a fork of
-`Dimach/rtracy`) at commit `455a64f`, on 2026-09-17. `tooling/rtracy` is the
-checkout it came from and is no longer where changes go - edit this copy.
+A fork of [`Dimach/rtracy`](https://github.com/Dimach/rtracy) that reads the
+`.utracy` v3 captures byond-tracy writes. The binary is `rtracy3`.
 
 This is a server for streaming `.utracy` capture files into the
 [Tracy](https://github.com/wolfpld/tracy) profiler.
@@ -13,8 +12,8 @@ This server allow partial streaming of large snapshots to prevent huge memory us
 
 ## The file it reads
 
-Only `.utracy` **v3**, which is what `crates/byond-tracy` writes: chunked, with
-the proc table in the body. [[profiling/utracy_v3.md]] is its spec, and `src/v3.rs`
+Only `.utracy` **v3**, which is what byond-tracy writes: chunked, with
+the proc table in the body. [`docs/utracy_v3.md`](docs/utracy_v3.md) is its spec, and `src/v3.rs`
 reads it. Anything else is rejected at the header with the version it found.
 
 Timestamps are not stored whole. Each one is a variable-width delta against the
@@ -39,7 +38,7 @@ it closes if it did not simply return: ` [error]`, ` [restart]`, ` [deopt]` or
 
 A `call_ext` zone is named after the library function it called, with the
 library as its file. The name comes from an ExternalName record
-([[profiling/utracy_v3.md#ExternalName]]), so it is the one zone kind whose name
+([spec](docs/utracy_v3.md#externalname)), so it is the one zone kind whose name
 is not in the proc catalog.
 
 The Statistics window gives each (proc, kind) pair its own named row, so
@@ -49,7 +48,7 @@ Linux 516.1687 map-send captures also name six engine phases: per-client sending
 atom changes, mob changes, turfmap updates, animations, and worker dispatch/wait.
 Map workers retain separate thread rows; serial sends stay on `Main`. These are
 v3 engine locations, with no file-version change. The recording behavior and
-supported build are documented in [[crates/byond-tracy/README.md]].
+supported build are documented in byond-tracy's README.
 
 Captures that include a hard delete also name three engine zones: `erase_ref`,
 `erase_image_ref` and `scan_mem`. They work on both platforms. Linux captures
@@ -93,7 +92,7 @@ replays into `tracy-capture` with every one named and no stand-in, and
 `tracy-csvexport` lists 39,838 rows for it.
 
 The writer stores those per-location totals in a small table beside each chunk
-([[profiling/utracy_v3.md#Totals table]]), so for the whole capture rtracy reads
+([spec](docs/utracy_v3.md#totals-table)), so for the whole capture rtracy reads
 the tables and decompresses no records. A capture from a writer without the
 tables, or a `-s`/`-l` window, still reads the records through. On the 3.4 GB
 capture, which predates the tables, that takes 63 seconds on this machine,
@@ -123,7 +122,7 @@ The message log carries dmeow's decisions, pinned to the tick they happened on:
 a proc it refused to compile with the reason, a proc it demoted after too many
 deopts, a compiled proc handing its frame back and why, and a proc the auto-tier
 never tried. The last two would repeat forever, so dmeow says each one once per
-capture and caps the family - see [[crates/byond-tracy/README.md]] § Messages.
+capture and caps the family - see byond-tracy's README, under Messages.
 They are colored by severity. A capture recorded without dmeow, or with a dmeow
 built without the `tracy` feature, has none.
 
@@ -137,15 +136,14 @@ Both come straight out of the capture. A plot is a number graphed under the
 timeline; a section is a named band drawn above the zones, one row per category.
 A band the capture leaves open at the stop is closed at the stop time, and a
 band whose start is behind `-s` is dropped whole rather than sent as a lone end.
-What writes them: [[crates/byond-tracy/README.md]] § Plots and § Sections.
+What writes them: byond-tracy's README, under Plots and Sections.
 
 ## Reading a wake-up
 
 A sleeping proc waking up shows as a run of ` [resumed]` zones back to back
 under `server_tick`, and the **last** of them is the proc that slept. BYOND
 parks a sleeper's callers along with it, restarts the outermost one, and that
-one replays its callee before doing anything else ([[vm/sleep_and_suspend.md]]
-Part 2). The outermost is usually a `waitfor = 0` wrapper such as `InvokeAsync`
+one replays its callee before doing anything else. The outermost is usually a `waitfor = 0` wrapper such as `InvokeAsync`
 or `StartProcessing`, because that is where the parked chain stops.
 
 To see every wake-up of one proc, use Tracy's Find Zone on its ` [resumed]`
@@ -154,8 +152,7 @@ frame on every sleep, so nothing identifies one task across its naps, and a row
 per proc name is what Find Zone already is.
 
 rtracy reads v3 only. A reader for v2, the C byond-tracy's format, is in this
-crate's `git log` if it is ever wanted; [[profiling/byond_tracy_architecture.md]]
-describes that format.
+repo's `git log` if it is ever wanted.
 
 The v3 reader has been checked against Tracy 0.14 itself: a capture from a live
 DreamDaemon replays with every zone named, and the per-proc call counts Tracy

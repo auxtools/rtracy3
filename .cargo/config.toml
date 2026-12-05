@@ -1,4 +1,0 @@
-# rtracy is a desktop tool that seeks through captures larger than 4 GiB, so it
-# builds x86_64 rather than following the workspace's i686 pin.
-[build]
-target = "x86_64-pc-windows-msvc"
