@@ -1,7 +1,10 @@
 [package]
 name = "rtracy"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/auxtools/rtracy3"
+publish = false
 
 # The `.utracy` v3 reader. The name leaves `rtracy` free for the v2 one.
 [[bin]]
