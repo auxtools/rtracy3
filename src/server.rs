@@ -566,13 +566,16 @@ mod tests {
 			under_root(root, "code/gas.dm"),
 			Some(root.join("code/gas.dm"))
 		);
-		for name in [
-			"../../secrets.txt",
-			"code/../../secrets.txt",
-			"/etc/passwd",
-			"C:\\Windows\\win.ini",
-		] {
+		for name in ["../../secrets.txt", "code/../../secrets.txt", "/etc/passwd"] {
 			assert_eq!(under_root(root, name), None, "{name} resolved");
+		}
+		// a drive letter is only a drive on windows. anywhere else it's one odd
+		// file name, which is fine as long as it stays under the root
+		let drive = under_root(root, "C:\\Windows\\win.ini");
+		if cfg!(windows) {
+			assert_eq!(drive, None);
+		} else {
+			assert!(drive.unwrap().starts_with(root));
 		}
 	}
 
