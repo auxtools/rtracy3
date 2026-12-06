@@ -1,7 +1,9 @@
 # RTracy server
 
 A fork of [`Dimach/rtracy`](https://github.com/Dimach/rtracy) that reads the
-`.utracy` v3 captures byond-tracy writes. The binary is `rtracy3`.
+`.utracy` v3 captures
+[byond-tracy](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md)
+writes. The binary is `rtracy3`.
 
 This is a server for streaming `.utracy` capture files into the
 [Tracy](https://github.com/wolfpld/tracy) profiler.
@@ -48,7 +50,8 @@ Linux 516.1687 map-send captures also name six engine phases: per-client sending
 atom changes, mob changes, turfmap updates, animations, and worker dispatch/wait.
 Map workers retain separate thread rows; serial sends stay on `Main`. These are
 v3 engine locations, with no file-version change. The recording behavior and
-supported build are documented in byond-tracy's README.
+supported build are documented in
+[byond-tracy's README](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md#linux-map-send-phases).
 
 Captures that include a hard delete also name three engine zones: `erase_ref`,
 `erase_image_ref` and `scan_mem`. They work on both platforms. Linux captures
@@ -122,7 +125,8 @@ The message log carries dmeow's decisions, pinned to the tick they happened on:
 a proc it refused to compile with the reason, a proc it demoted after too many
 deopts, a compiled proc handing its frame back and why, and a proc the auto-tier
 never tried. The last two would repeat forever, so dmeow says each one once per
-capture and caps the family - see byond-tracy's README, under Messages.
+capture and caps the family - see byond-tracy's README, under
+[Messages](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md#messages).
 They are colored by severity. A capture recorded without dmeow, or with a dmeow
 built without the `tracy` feature, has none.
 
@@ -136,7 +140,9 @@ Both come straight out of the capture. A plot is a number graphed under the
 timeline; a section is a named band drawn above the zones, one row per category.
 A band the capture leaves open at the stop is closed at the stop time, and a
 band whose start is behind `-s` is dropped whole rather than sent as a lone end.
-What writes them: byond-tracy's README, under Plots and Sections.
+What writes them: byond-tracy's README, under
+[Plots](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md#plots) and
+[Sections](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md#sections).
 
 ## Reading a wake-up
 

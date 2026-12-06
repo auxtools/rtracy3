@@ -1,12 +1,15 @@
 # `.utracy` v3
 
-The capture file byond-tracy writes, on BYOND 516.1659 to 516.1687, Windows and
+The capture file
+[byond-tracy](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md)
+writes, on BYOND 516.1659 to 516.1687, Windows and
 Linux. rtracy replays it into Tracy. v3 shares only its magic with v2, the C
 byond-tracy's format. Everything after the magic is different.
 
 This file is the contract. rtracy's reader (`src/v3.rs`) implements it from
 scratch, so any change here needs a matching change there and in byond-tracy's
-writer.
+writer (`crates/byond-tracy` in
+[auxtools/byond-runtime](https://github.com/auxtools/byond-runtime)).
 
 **v3 is released**, so every capture written to it has to keep opening. Two
 kinds of change stay in v3: a new header field after the last one (a reader
@@ -62,7 +65,8 @@ room for it. A capture with no `chunk_totals` field has the older chunk framing.
 
 Every timestamp in the file is a raw reading of one clock, the same for every
 record: the TSC by default, or the OS monotonic clock in nanoseconds when
-`BYOND_TRACY_CLOCK=os` is set (see byond-tracy's README). The field names say
+`BYOND_TRACY_CLOCK=os` is set (see
+[byond-tracy's README](https://github.com/auxtools/byond-runtime/blob/main/crates/byond-tracy/README.md#recording)). The field names say
 TSC either way. A timestamp's wall-clock time is
 `epoch_unix_ns + (ts - epoch_tsc) * ns_per_tsc`, done in signed arithmetic.
 
@@ -90,7 +94,7 @@ A chunk counts only when all of it is there, totals included.
 ### Totals table
 
 The totals let a reader add up time per location without decompressing a
-single record: rtracy's ranking at startup, and byond-re's `utracy_proc_weight.py`.
+single record: rtracy's ranking at startup, and offline per-proc weighting scripts.
 It is one row per `(loc_id, kind)` that had a zone close in this chunk, sorted
 by `kind` and then `loc_id`:
 
