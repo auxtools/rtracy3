@@ -277,6 +277,8 @@ id. For kind 3 it indexes this table instead:
 | `25` | `pathfind tile check`: inside `pathfind_step_dir`, BYOND's single-turf passability check per unique tile |
 | `26` | `pathfind pixel scan`: inside `pathfind_step_dir`, the turf contents scan checking for pixel-mover obstacles |
 | `27` | `pathfind fallback`: inside `pathfind_step_dir`, stock BYOND fallback when the fast path bails out |
+| `28` | `json_encode`: BYOND's `json_encode()` builtin (outermost call only on Linux, top-level entry on Windows) |
+| `29` | `json_decode`: BYOND's `json_decode()` builtin (outermost call only on Linux, top-level entry on Windows) |
 
 Locations 2 through 5 come from a dmeow built with the `tracy` feature. Locations
 3 through 5 nest inside a compile zone (kind 4) on a compile worker's thread, or

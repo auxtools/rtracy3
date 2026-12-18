@@ -190,7 +190,7 @@ const MESSAGE_COLORS: [[u8; 3]; 6] = [
 	[0xFF, 0x00, 0x00],
 ];
 
-const ENGINE_NAMES: [&str; 28] = [
+const ENGINE_NAMES: [&str; 30] = [
 	"server_tick",
 	"send_maps",
 	"dmeow compile",
@@ -219,6 +219,8 @@ const ENGINE_NAMES: [&str; 28] = [
 	"pathfind tile check",
 	"pathfind pixel scan",
 	"pathfind fallback",
+	"json_encode",
+	"json_decode",
 ];
 /// Stands in for an engine zone from a writer newer than this reader.
 const ENGINE_UNKNOWN: &str = "engine";
