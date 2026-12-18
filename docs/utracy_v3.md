@@ -271,6 +271,12 @@ id. For kind 3 it indexes this table instead:
 | `19` | `replay vis_contents`: inside `replay tick` |
 | `20` | `replay clients`: inside `replay tick`, every connected client's view, screen and images |
 | `21` | `replay animations`: inside `replay tick` |
+| `22` | `turf_slot_gc`: BYOND freeing unused turf slots (Linux only) |
+| `23` | `pathfind_step_dir`: BYOND's built-in pathfinder (`step_to`, `get_step_to`, `get_steps_to`, `walk_to`; Linux only) |
+| `24` | `pathfind setup`: inside `pathfind_step_dir`, `byond-speedups`'s fast-path gate, coord resolution, and view-box setup |
+| `25` | `pathfind tile check`: inside `pathfind_step_dir`, BYOND's single-turf passability check per unique tile |
+| `26` | `pathfind pixel scan`: inside `pathfind_step_dir`, the turf contents scan checking for pixel-mover obstacles |
+| `27` | `pathfind fallback`: inside `pathfind_step_dir`, stock BYOND fallback when the fast path bails out |
 
 Locations 2 through 5 come from a dmeow built with the `tracy` feature. Locations
 3 through 5 nest inside a compile zone (kind 4) on a compile worker's thread, or
