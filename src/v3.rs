@@ -190,7 +190,7 @@ const MESSAGE_COLORS: [[u8; 3]; 6] = [
 	[0xFF, 0x00, 0x00],
 ];
 
-const ENGINE_NAMES: [&str; 30] = [
+const ENGINE_NAMES: [&str; 41] = [
 	"server_tick",
 	"send_maps",
 	"dmeow compile",
@@ -221,6 +221,17 @@ const ENGINE_NAMES: [&str; 30] = [
 	"pathfind fallback",
 	"json_encode",
 	"json_decode",
+	"map changes consume",
+	"map deleted images",
+	"map hud update",
+	"map statpanel",
+	"map client prep",
+	"map worker callbacks",
+	"map update chunks",
+	"map changed turfs",
+	"map turf chunk info",
+	"map vis check",
+	"map turf loop",
 ];
 /// Stands in for an engine zone from a writer newer than this reader.
 const ENGINE_UNKNOWN: &str = "engine";

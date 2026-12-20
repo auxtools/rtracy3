@@ -279,6 +279,17 @@ id. For kind 3 it indexes this table instead:
 | `27` | `pathfind fallback`: inside `pathfind_step_dir`, stock BYOND fallback when the fast path bails out |
 | `28` | `json_encode`: BYOND's `json_encode()` builtin (outermost call only on Linux, top-level entry on Windows) |
 | `29` | `json_decode`: BYOND's `json_decode()` builtin (outermost call only on Linux, top-level entry on Windows) |
+| `30` | `map changes consume`: inside `send_maps`, initial map-change housekeeping (`map_changes_consume`; Linux 516.1687) |
+| `31` | `map deleted images`: inside `send_maps`, per-client deleted-image flush (Linux 516.1687) |
+| `32` | `map hud update`: inside `send_maps`, per-client HUD update pass (Linux 516.1687) |
+| `33` | `map statpanel`: inside `send_maps`, per-client statpanel update (Linux 516.1687) |
+| `34` | `map client prep`: inside `send_maps`, per-client eye/view preparation before worker dispatch (Linux 516.1687) |
+| `35` | `map worker callbacks`: inside `send_maps`, main-thread `DungThreadManager::ProcessCallbacks` drain after worker dispatch (Linux 516.1687) |
+| `36` | `map update chunks`: inside `map client send`, chunk bookkeeping (Linux 516.1687) |
+| `37` | `map changed turfs`: inside `map client send`, sending changed turfs (Linux 516.1687) |
+| `38` | `map turf chunk info`: inside `map client send`, sending turf chunk descriptors (Linux 516.1687) |
+| `39` | `map vis check`: inside `map client send`, clearing seen flags and scanning HUD/image/screen `vis_contents` and queued atoms (Linux 516.1687) |
+| `40` | `map turf loop`: inside `map client send`, scanning turfs in view, tracking movables, and checking unseen nodes (Linux 516.1687) |
 
 Locations 2 through 5 come from a dmeow built with the `tracy` feature. Locations
 3 through 5 nest inside a compile zone (kind 4) on a compile worker's thread, or
