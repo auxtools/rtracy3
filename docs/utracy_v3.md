@@ -220,9 +220,10 @@ thread's.
 One record per proc, for the whole proc table, before any other record. On a
 large codebase this spans many chunks.
 
-- `path` is the proc's path as auxtools prints it: `/datum/foo/proc_name`, and
-  `/name` for a global proc (no `/proc/`). Strings are BYOND's own bytes, UTF-8
-  on 516.
+- `path` is the proc's path as BYOND has it: `/datum/foo/proc/name`,
+  `/mob/verb/name`, `/datum/foo/name` for an override, and `/proc/name` for a
+  global proc. Older writers left out `/proc/` and `/verb/`: `/datum/foo/name`,
+  and `/name` for a global proc. Strings are BYOND's own bytes, UTF-8 on 516.
 - `file` is empty when the proc's bytecode does not start with a file marker.
 - `line` comes from the line marker right after the file marker. That is
   usually the proc's first statement, not its declaration. It is `0xFFFFFFFF`

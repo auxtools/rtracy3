@@ -46,6 +46,15 @@ is not in the proc catalog.
 The Statistics window gives each (proc, kind) pair its own named row, so
 interpreted and compiled calls can be compared separately.
 
+With `--plain-names` every zone of a proc goes out under its bare path, so the
+proc has one row, with all its zones added up: interpreted, resumed and compiled
+calls, and dmeow's builds of it. A proc under a stand-in still has no row of its
+own ([below](#more-zone-names-than-tracy-holds)). No zone gets a second label as
+it closes. The colors stay, so the timeline still tells most zones apart; a
+` [restart]` zone has no color of its own and looks like a normal return. Use it
+for tools that look procs up by name, or to compare with a capture of the C
+byond-tracy.
+
 Linux 516.1687 map-send captures also name six engine phases: per-client sending,
 atom changes, mob changes, turfmap updates, animations, and worker dispatch/wait.
 Map workers retain separate thread rows; serial sends stay on `Main`. These are
@@ -65,10 +74,10 @@ A capture taken while the replay recorder runs also names six more:
 
 Tracy 0.14 and 0.15 keep a zone's source location in 16 bits, so one trace holds about
 32,765 static ones, and about as many allocated ones in a separate list. rtracy
-uses one per (proc, kind) pair, and a full round has more than the first list
-holds: a 97-minute capture of a live round has 50,316. One past a list's limit
-and `tracy-capture` stops with "Too many source locations", while the GUI
-crashes.
+uses one per (proc, kind) pair, or one per proc with `--plain-names`. A full
+round has more pairs than the first list holds: a 97-minute capture of a live
+round has 50,316. One past a list's limit and `tracy-capture` stops with "Too
+many source locations", while the GUI crashes.
 
 So before it listens, rtracy reads the part of the capture it is going to replay
 once and adds up the time spent in each location's zones. The 32,000 that took
@@ -153,7 +162,7 @@ one replays its callee before doing anything else. The outermost is usually a `w
 or `StartProcessing`, because that is where the parked chain stops.
 
 To see every wake-up of one proc, use Tracy's Find Zone on its ` [resumed]`
-name. There is no Tracy row per sleeping task: BYOND makes a fresh copy of the
+name, which `--plain-names` leaves out. There is no Tracy row per sleeping task: BYOND makes a fresh copy of the
 frame on every sleep, so nothing identifies one task across its naps, and a row
 per proc name is what Find Zone already is.
 
@@ -201,6 +210,7 @@ Optional arguments
 | -s skip | Skip desired amount of frames from snapshot begin |
 | -l limit | Limit desired amount of frames to be streamed |
 | -r dir | Checkout the capture's `.dm` paths are relative to |
+| --plain-names | One name and one Statistics row per proc, without ` [resumed]`, ` [jit]`, ` [error]` and the like |
 
 For example if you want to stream 30 minutes of data after 10 minutes from start (assuming you snapshot written at 10 frames per second) run ./rtracy3 you_file.utracy -s 6000 -l 18000
 

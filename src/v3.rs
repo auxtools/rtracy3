@@ -170,6 +170,15 @@ fn reason_suffix(reason: u8) -> Option<&'static str> {
 	})
 }
 
+/// The location a proc's plain interpreted calls have, for any zone of that
+/// proc. Other zones keep theirs.
+fn bare_location(location: u64) -> u64 {
+	match kind_suffix(location & TAG_MASK) {
+		Some(_) => location & !TAG_MASK,
+		None => location,
+	}
+}
+
 fn recolor(reason: u8) -> Option<[u8; 3]> {
 	Some(match reason {
 		REASON_RUNTIME_ERROR => COLOR_ERROR,
@@ -415,7 +424,7 @@ pub enum Out {
 	End {
 		ts: u64,
 	},
-	/// Applies to the zone the next [`Out::End`] closes.
+	/// Recolors the innermost open zone.
 	Color {
 		rgb: [u8; 3],
 	},
@@ -1018,6 +1027,8 @@ pub struct Replay<'l> {
 	/// sent as a rename. Empty unless the capture holds more locations than
 	/// Tracy has static ones.
 	shared: &'l FxHashMap<u64, Placement>,
+	/// See [`Capture::plain_names`].
+	plain_names: bool,
 	pending: VecDeque<Out>,
 	/// Zones open per thread, innermost last. Each thread has its own stack in
 	/// Tracy, so a single counter would let one thread's end close another's
@@ -1061,6 +1072,7 @@ impl<'l> Replay<'l> {
 		stream: ChunkStream,
 		catalog: &'l Catalog,
 		shared: &'l FxHashMap<u64, Placement>,
+		plain_names: bool,
 		skip: u64,
 		limit: u64,
 	) -> Self {
@@ -1068,6 +1080,7 @@ impl<'l> Replay<'l> {
 			stream,
 			catalog,
 			shared,
+			plain_names,
 			pending: VecDeque::new(),
 			open: FxHashMap::default(),
 			thread: GAME_THREAD,
@@ -1195,6 +1208,12 @@ impl<'l> Replay<'l> {
 	}
 
 	fn begin(&mut self, ts: u64, location: u64) {
+		let kind = location & TAG_MASK;
+		let location = if self.plain_names {
+			bare_location(location)
+		} else {
+			location
+		};
 		self.label_kind(location);
 		self.on_thread();
 		self.open.entry(self.thread).or_default().push(location);
@@ -1223,6 +1242,12 @@ impl<'l> Replay<'l> {
 				});
 			}
 		}
+		// the location no longer says how the proc ran, so the zone has to
+		if location & TAG_MASK != kind {
+			self.pending.push_back(Out::Color {
+				rgb: tag_color(kind),
+			});
+		}
 	}
 
 	/// The recolor and the rename apply to the zone this closes, so they go out
@@ -1238,7 +1263,7 @@ impl<'l> Replay<'l> {
 			if let Some(rgb) = recolor(reason) {
 				self.pending.push_back(Out::Color { rgb });
 			}
-			if reason_suffix(reason).is_some() {
+			if !self.plain_names && reason_suffix(reason).is_some() {
 				self.pending.push_back(Out::Name { location, reason });
 			}
 		}
@@ -1529,6 +1554,10 @@ pub struct Capture {
 	pub header: Header,
 	pub catalog: Catalog,
 	shared: FxHashMap<u64, Placement>,
+	/// Sends every zone of a proc under one location and its bare name, so
+	/// Tracy adds them up in one Statistics row. Set it before
+	/// [`Capture::share_cheapest_locations`], which counts locations.
+	pub plain_names: bool,
 }
 
 impl Capture {
@@ -1546,6 +1575,7 @@ impl Capture {
 				header,
 				catalog,
 				shared: FxHashMap::default(),
+				plain_names: false,
 			},
 			problem,
 		))
@@ -1667,7 +1697,11 @@ impl Capture {
 				let loc_id = u32::from_le_bytes(row[0..4].try_into().unwrap());
 				let incl = u64::from_le_bytes(row[5..13].try_into().unwrap());
 				let zones = u32::from_le_bytes(row[21..25].try_into().unwrap());
-				let (ticks, count) = used.entry(location_id(loc_id, row[4])).or_default();
+				let mut location = location_id(loc_id, row[4]);
+				if self.plain_names {
+					location = bare_location(location);
+				}
+				let (ticks, count) = used.entry(location).or_default();
 				*ticks += incl;
 				*count += u64::from(zones);
 			}
@@ -1686,6 +1720,7 @@ impl Capture {
 			stream,
 			&self.catalog,
 			&self.shared,
+			self.plain_names,
 			skip,
 			limit,
 		))
@@ -1969,6 +2004,113 @@ mod tests {
 		assert_ne!(jit, resumed, "both kinds share one name pointer");
 		assert_eq!(jit_name, "/datum/controller/proc/fire [jit]");
 		assert_eq!(resumed_name, "/datum/controller/proc/fire [resumed]");
+	}
+
+	/// Every zone's name and color once it closed, in closing order.
+	fn closed_zones(capture: &Capture) -> Vec<(String, [u8; 3])> {
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		assert_balanced(&out);
+		let mut thread = GAME_THREAD;
+		let mut open: HashMap<u32, Vec<_>> = HashMap::new();
+		let mut closed = Vec::new();
+		for item in &out {
+			let here = open.entry(thread).or_default();
+			match *item {
+				Out::Thread { id } => thread = id,
+				Out::Begin { location, .. } => {
+					let at = replay.source_location(location).unwrap();
+					let name = replay.string(at.function).unwrap();
+					here.push((name, [at.color_r, at.color_g, at.color_b]));
+				}
+				Out::Name { location, reason } => {
+					here.last_mut().unwrap().0 = replay.zone_label(location, reason).unwrap();
+				}
+				Out::Color { rgb } => here.last_mut().unwrap().1 = rgb,
+				Out::End { .. } => closed.push(here.pop().unwrap()),
+				_ => {}
+			}
+		}
+		closed
+	}
+
+	/// The locations each proc's zones began under, by the name they closed with.
+	fn sent_locations(capture: &Capture) -> HashMap<String, HashSet<(u64, bool)>> {
+		let mut replay = capture.replay(0, u64::MAX).unwrap();
+		let out: Vec<Out> = replay.by_ref().collect();
+		let mut thread = GAME_THREAD;
+		let mut open: HashMap<u32, Vec<_>> = HashMap::new();
+		let mut sent: HashMap<String, HashSet<(u64, bool)>> = HashMap::new();
+		for item in &out {
+			let here = open.entry(thread).or_default();
+			match *item {
+				Out::Thread { id } => thread = id,
+				Out::Begin {
+					location, alloc, ..
+				} => {
+					let at = replay.source_location(location).unwrap();
+					here.push((replay.string(at.function).unwrap(), (location, alloc)));
+				}
+				Out::Name { location, reason } => {
+					here.last_mut().unwrap().0 = replay.zone_label(location, reason).unwrap();
+				}
+				Out::End { .. } => {
+					let (name, at) = here.pop().unwrap();
+					sent.entry(name).or_default().insert(at);
+				}
+				_ => {}
+			}
+		}
+		sent
+	}
+
+	/// Tracy has one Statistics row per location, so a proc's zones add up only
+	/// when they are all sent under the same one.
+	#[test]
+	fn plain_names_send_a_proc_under_one_location_and_keep_its_colors() {
+		let mut capture = capture(FIXTURE, "rtracy_v3_plain.utracy");
+		let locations = |capture: &Capture, wanted: &str| -> HashSet<u64> {
+			let mut replay = capture.replay(0, u64::MAX).unwrap();
+			let out: Vec<Out> = replay.by_ref().collect();
+			out.iter()
+				.filter_map(|item| match *item {
+					Out::Begin { location, .. } => Some(location),
+					_ => None,
+				})
+				.filter(|location| {
+					let at = replay.source_location(*location).unwrap();
+					replay.string(at.function).unwrap().starts_with(wanted)
+				})
+				.collect()
+		};
+		const FIRE: &str = "/datum/controller/proc/fire";
+		assert!(locations(&capture, FIRE).len() > 1);
+		let bare: Vec<_> = closed_zones(&capture)
+			.into_iter()
+			.map(|(name, color)| (name.split(" [").next().unwrap().to_owned(), color))
+			.collect();
+
+		capture.plain_names = true;
+		assert_eq!(locations(&capture, FIRE).len(), 1);
+		assert_eq!(closed_zones(&capture), bare);
+
+		// the table has to be added up under the locations the zones are sent
+		// under, or the budget is spent on ones that never go out
+		let from_totals = capture.used_from_totals().unwrap();
+		let by_replay = capture.used_by_replay(0, u64::from(u32::MAX)).unwrap();
+		assert_eq!(from_totals, by_replay);
+
+		// no static location and at most one allocated, so the rest are under
+		// stand-ins, which must not split a proc by kind either
+		for allocated in [0, 1] {
+			capture
+				.share_cheapest_locations(0, u64::MAX, 0, allocated)
+				.unwrap();
+			assert_eq!(closed_zones(&capture), bare);
+			for (name, sent) in sent_locations(&capture) {
+				assert_eq!(sent.len(), 1, "{name} went out under {sent:?}");
+			}
+		}
 	}
 
 	/// Tracy holds about 32,000 static source locations and as many allocated
