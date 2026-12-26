@@ -35,6 +35,13 @@ struct CliArgs {
 	/// in Tracy opens its source
 	#[arg(short = 'r', long)]
 	source_root: Option<PathBuf>,
+
+	/// Send every zone of a proc under its bare name, without ` [resumed]`,
+	/// ` [jit]`, ` [error]` and the like, so the proc has one row in Tracy's
+	/// statistics. Zone colors still tell them apart, except ` [restart]`,
+	/// which has none
+	#[arg(long)]
+	plain_names: bool,
 }
 
 fn main() {
@@ -47,6 +54,7 @@ fn main() {
 			return;
 		}
 	};
+	capture.plain_names = args.plain_names;
 	let parts = parts::part_paths(&capture.path).len();
 	if parts > 1 {
 		println!("Reading {parts} parts as one capture");
